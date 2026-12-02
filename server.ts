@@ -8,7 +8,7 @@ import {
   handleGeneratePlan,
   handleCoachChat,
   handleReviewWorkouts,
-} from './serverCoach';
+} from './serverCoach.ts';
 
 
 dotenv.config();
@@ -27,8 +27,12 @@ process.on('unhandledRejection', (reason, promise) => {
 const app = express();
 
 // Parse port & host from process.env or CLI flags (e.g. tsx server.ts --port 3000 --host 0.0.0.0)
-let parsedPort = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
-let parsedHost = '0.0.0.0';
+// Note: In AI Studio container, NGINX_PORT=8080 and PORT=8080 are used by Nginx while DEFAULT_APP_PORT=3000 is the applet port.
+const envPort = process.env.DEFAULT_APP_PORT
+  || process.env.npm_config_port
+  || (process.env.PORT && process.env.PORT !== process.env.NGINX_PORT && process.env.PORT !== '8080' ? process.env.PORT : '3000');
+let parsedPort = parseInt(envPort, 10) || 3000;
+let parsedHost = process.env.npm_config_host || '0.0.0.0';
 
 for (let i = 2; i < process.argv.length; i++) {
   if (process.argv[i] === '--port' && process.argv[i + 1]) {
@@ -154,7 +158,7 @@ const handleOAuthCallback = async (req: express.Request, res: express.Response) 
         }),
       });
 
-      tokenData = await response.json();
+      tokenData = await parseStravaResponse64Safe(response);
       if (!response.ok) {
         throw new Error(tokenData.message || 'Token exchange failed');
       }
@@ -213,6 +217,33 @@ const handleOAuthCallback = async (req: express.Request, res: express.Response) 
 app.get('/auth/callback', handleOAuthCallback);
 app.get('/auth/callback/', handleOAuthCallback);
 
+// Google Apps Script Token Bridge fallback proxy (avoids any browser redirect CORS issues)
+app.post('/api/google/bridge-token', async (req, res) => {
+  try {
+    const { bridgeUrl } = req.body || {};
+    if (!bridgeUrl || typeof bridgeUrl !== 'string' || !bridgeUrl.startsWith('https://script.google.com/')) {
+      return res.status(400).json({ error: 'Valid Google Apps Script Web App URL is required' });
+    }
+    const response = await fetch(bridgeUrl.trim(), {
+      method: 'GET',
+      redirect: 'follow',
+      headers: { Accept: 'application/json' },
+    });
+    const text = await response.text();
+    let json: any = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      return res.status(502).json({
+        error: 'Apps Script Web App did not return valid JSON. Ensure Who has access is set to "Anyone".',
+      });
+    }
+    return res.status(response.ok ? 200 : response.status).json(json);
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Failed to reach Google Apps Script bridge' });
+  }
+});
+
 // Forward Strava's rate limit headers to client
 function forwardStravaRateLimitHeaders(stravaHeaders: Headers, response: express.Response) {
   const headersToForward = [
@@ -231,6 +262,73 @@ function forwardStravaRateLimitHeaders(stravaHeaders: Headers, response: express
     'Access-Control-Expose-Headers',
     'x-readratelimit-limit, x-readratelimit-usage, x-ratelimit-limit, x-ratelimit-usage'
   );
+}
+
+/**
+ * Validates a Strava 64-bit unsigned/signed integer ID as a string without converting to a 53-bit JS Number.
+ */
+function isValidStravaIdParam(rawId: unknown): boolean {
+  const str = String(rawId ?? '').trim();
+  return /^[1-9]\d{0,19}$/.test(str);
+}
+
+/**
+ * Recursively normalizes Strava objects so `id` and `id_str` (as well as `activity_id` / `activity_id_str`
+ * and nested `athlete.id` / `athlete.id_str`) always preserve the exact 64-bit string representation (`id_str`).
+ */
+function normalizeStravaIdFields<T = any>(input: T): T {
+  if (Array.isArray(input)) {
+    return input.map((item) => normalizeStravaIdFields(item)) as unknown as T;
+  }
+  if (input && typeof input === 'object') {
+    const obj = { ...(input as Record<string, any>) };
+    if (obj.id_str !== undefined && obj.id_str !== null && String(obj.id_str).trim() !== '') {
+      obj.id_str = String(obj.id_str).trim();
+      obj.id = obj.id_str;
+    } else if (obj.id !== undefined && obj.id !== null) {
+      obj.id_str = String(obj.id);
+    }
+
+    if (
+      obj.activity_id_str !== undefined &&
+      obj.activity_id_str !== null &&
+      String(obj.activity_id_str).trim() !== ''
+    ) {
+      obj.activity_id_str = String(obj.activity_id_str).trim();
+      obj.activity_id = obj.activity_id_str;
+    } else if (obj.activity_id !== undefined && obj.activity_id !== null) {
+      obj.activity_id_str = String(obj.activity_id);
+      obj.activity_id = String(obj.activity_id);
+    }
+
+    for (const key of Object.keys(obj)) {
+      const val = obj[key];
+      if (val && typeof val === 'object') {
+        obj[key] = normalizeStravaIdFields(val);
+      }
+    }
+    return obj as T;
+  }
+  return input;
+}
+
+/**
+ * Parses a Strava HTTP Response as JSON while quoting 15+ digit 64-bit integer IDs before `JSON.parse`
+ * and normalizing `id` / `id_str` fields so 64-bit Activity & Athlete IDs never lose precision.
+ */
+async function parseStravaResponse64Safe(response: Response): Promise<any> {
+  const rawText = await response.text();
+  if (!rawText || !rawText.trim()) return {};
+  const safeText = rawText.replace(
+    /"(id|activity_id|upload_id|athlete_id)"\s*:\s*(\d{15,})\b/g,
+    '"$1":"$2"'
+  );
+  try {
+    const parsed = JSON.parse(safeText);
+    return normalizeStravaIdFields(parsed);
+  } catch {
+    return {};
+  }
 }
 
 // Direct Upload to Strava Activity Upload API
@@ -266,7 +364,7 @@ app.post('/api/strava/upload', async (req, res) => {
     });
 
     forwardStravaRateLimitHeaders(stravaRes.headers, res);
-    const data = await stravaRes.json();
+    const data = await parseStravaResponse64Safe(stravaRes);
     if (!stravaRes.ok) {
       return res.status(stravaRes.status).json({
         error: data.message || 'Strava upload failed',
@@ -276,8 +374,8 @@ app.post('/api/strava/upload', async (req, res) => {
 
     res.json({
       success: true,
-      uploadId: data.id_str || data.id,
-      activityId: data.activity_id,
+      uploadId: data.id_str || (data.id != null ? String(data.id) : null),
+      activityId: data.activity_id_str || (data.activity_id != null ? String(data.activity_id) : null),
       status: data.status,
       error: data.error || null,
     });
@@ -295,7 +393,7 @@ app.get('/api/strava/uploads/:uploadId', async (req, res) => {
       return res.status(401).json({ error: 'Strava access token is required' });
     }
 
-    const stravaRes = await fetch(`https://www.strava.com/api/v3/uploads/${uploadId}`, {
+    const stravaRes = await fetch(`https://www.strava.com/api/v3/uploads/${encodeURIComponent(uploadId)}`, {
       method: 'GET',
       headers: {
         Authorization: authHeader,
@@ -303,7 +401,7 @@ app.get('/api/strava/uploads/:uploadId', async (req, res) => {
     });
 
     forwardStravaRateLimitHeaders(stravaRes.headers, res);
-    const data = await stravaRes.json();
+    const data = await parseStravaResponse64Safe(stravaRes);
     return res.status(stravaRes.status).json(data);
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Error checking upload status' });
@@ -341,7 +439,7 @@ app.get('/api/strava/activities', async (req, res) => {
     );
 
     forwardStravaRateLimitHeaders(stravaRes.headers, res);
-    const data = await stravaRes.json();
+    const data = await parseStravaResponse64Safe(stravaRes);
     if (!stravaRes.ok) {
       return res.status(stravaRes.status).json(data);
     }
@@ -359,17 +457,17 @@ app.get('/api/strava/activities/:activityId', async (req, res) => {
       return res.status(401).json({ error: 'Strava access token is required' });
     }
 
-    const activityId = Number(req.params.activityId);
-    if (!Number.isSafeInteger(activityId) || activityId <= 0) {
+    const activityId = String(req.params.activityId || '').trim();
+    if (!isValidStravaIdParam(activityId)) {
       return res.status(400).json({ error: 'A valid Strava activity ID is required' });
     }
 
-    const stravaRes = await fetch(`https://www.strava.com/api/v3/activities/${activityId}`, {
+    const stravaRes = await fetch(`https://www.strava.com/api/v3/activities/${encodeURIComponent(activityId)}`, {
       method: 'GET',
       headers: { Authorization: authHeader, Accept: 'application/json' },
     });
     forwardStravaRateLimitHeaders(stravaRes.headers, res);
-    const data = await stravaRes.json();
+    const data = await parseStravaResponse64Safe(stravaRes);
     return res.status(stravaRes.status).json(data);
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Error fetching Strava activity details' });
@@ -384,17 +482,17 @@ app.get('/api/strava/activities/:activityId/laps', async (req, res) => {
       return res.status(401).json({ error: 'Strava access token is required' });
     }
 
-    const activityId = Number(req.params.activityId);
-    if (!Number.isSafeInteger(activityId) || activityId <= 0) {
+    const activityId = String(req.params.activityId || '').trim();
+    if (!isValidStravaIdParam(activityId)) {
       return res.status(400).json({ error: 'A valid Strava activity ID is required' });
     }
 
-    const stravaRes = await fetch(`https://www.strava.com/api/v3/activities/${activityId}/laps`, {
+    const stravaRes = await fetch(`https://www.strava.com/api/v3/activities/${encodeURIComponent(activityId)}/laps`, {
       method: 'GET',
       headers: { Authorization: authHeader, Accept: 'application/json' },
     });
     forwardStravaRateLimitHeaders(stravaRes.headers, res);
-    const data = await stravaRes.json();
+    const data = await parseStravaResponse64Safe(stravaRes);
     return res.status(stravaRes.status).json(data);
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Error fetching Strava activity laps' });
@@ -409,12 +507,12 @@ app.put('/api/strava/activities/:activityId', async (req, res) => {
       return res.status(401).json({ error: 'Strava access token is required' });
     }
 
-    const activityId = Number(req.params.activityId);
-    if (!Number.isSafeInteger(activityId) || activityId <= 0) {
+    const activityId = String(req.params.activityId || '').trim();
+    if (!isValidStravaIdParam(activityId)) {
       return res.status(400).json({ error: 'A valid Strava activity ID is required' });
     }
 
-    const stravaRes = await fetch(`https://www.strava.com/api/v3/activities/${activityId}`, {
+    const stravaRes = await fetch(`https://www.strava.com/api/v3/activities/${encodeURIComponent(activityId)}`, {
       method: 'PUT',
       headers: {
         Authorization: authHeader,
@@ -425,7 +523,7 @@ app.put('/api/strava/activities/:activityId', async (req, res) => {
     });
 
     forwardStravaRateLimitHeaders(stravaRes.headers, res);
-    const data = await stravaRes.json();
+    const data = await parseStravaResponse64Safe(stravaRes);
     return res.status(stravaRes.status).json(data);
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Error updating Strava activity' });
@@ -439,21 +537,25 @@ app.get('/api/strava/activities/:activityId/streams', async (req, res) => {
       return res.status(401).json({ error: 'Strava access token is required' });
     }
 
-    const activityId = Number(req.params.activityId);
-    if (!Number.isSafeInteger(activityId) || activityId <= 0) {
+    const activityId = String(req.params.activityId || '').trim();
+    if (!isValidStravaIdParam(activityId)) {
       return res.status(400).json({ error: 'A valid Strava activity ID is required' });
     }
 
-    const keys = 'time,distance,latlng,altitude,velocity_smooth,heartrate,cadence,watts,temp,moving,grade_smooth';
+    const defaultKeys = 'time,distance,latlng,altitude,velocity_smooth,heartrate,cadence,watts,temp,moving,grade_smooth';
+    const requestedKeys =
+      typeof req.query.keys === 'string' && req.query.keys.trim().length > 0
+        ? req.query.keys.trim()
+        : defaultKeys;
     const stravaRes = await fetch(
-      `https://www.strava.com/api/v3/activities/${activityId}/streams?keys=${keys}&key_by_type=true`,
+      `https://www.strava.com/api/v3/activities/${encodeURIComponent(activityId)}/streams?keys=${encodeURIComponent(requestedKeys)}&key_by_type=true`,
       {
         method: 'GET',
         headers: { Authorization: authHeader, Accept: 'application/json' },
       }
     );
     forwardStravaRateLimitHeaders(stravaRes.headers, res);
-    const data = await stravaRes.json();
+    const data = await parseStravaResponse64Safe(stravaRes);
     return res.status(stravaRes.status).json(data);
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Error fetching Strava activity streams' });
@@ -473,7 +575,7 @@ app.get('/api/strava/athlete', async (req, res) => {
       headers: { Authorization: authHeader, Accept: 'application/json' },
     });
     forwardStravaRateLimitHeaders(stravaRes.headers, res);
-    const data = await stravaRes.json();
+    const data = await parseStravaResponse64Safe(stravaRes);
     return res.status(stravaRes.status).json(data);
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Error fetching Strava athlete profile' });
@@ -498,7 +600,7 @@ app.get('/api/strava/gear/:gearId', async (req, res) => {
       headers: { Authorization: authHeader, Accept: 'application/json' },
     });
     forwardStravaRateLimitHeaders(stravaRes.headers, res);
-    const data = await stravaRes.json();
+    const data = await parseStravaResponse64Safe(stravaRes);
     return res.status(stravaRes.status).json(data);
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Error fetching Strava gear details' });
@@ -527,7 +629,7 @@ app.post('/api/strava/refresh', async (req, res) => {
       }),
     });
 
-    const data = await response.json();
+    const data = await parseStravaResponse64Safe(response);
     if (!response.ok) {
       return res.status(response.status).json(data);
     }
@@ -1147,12 +1249,27 @@ app.post('/api/coach/review-workouts', handleReviewWorkouts);
 // Setup Vite middleware in dev or static files in production
 async function startServer() {
   if (!isProduction) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    let viteMiddleware: any = null;
+    const viteReadyPromise = (async () => {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      viteMiddleware = vite.middlewares;
+      return vite;
+    })();
+
+    app.use(async (req, res, next) => {
+      try {
+        if (!viteMiddleware) {
+          await viteReadyPromise;
+        }
+        return viteMiddleware(req, res, next);
+      } catch (err) {
+        return next(err);
+      }
     });
-    app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));

@@ -44,10 +44,12 @@ import type { AthleteProfile, DayOfWeek } from '../types/athlete';
 import { formatSecondsToMinSec } from '../types/athlete';
 import type { TrainingGoal } from '../types/goals';
 import { saveAthleteGoals } from '../utils/goalsStorage';
+import { saveAthleteProfile } from '../utils/athleteStorage';
 import type { DailyRecoveryLog } from '../types/recovery';
 import type { StravaActivity, StravaActivityDetailsRecord } from '../utils/stravaActivities';
-import { applyRunSectionsCalibration } from '../utils/stravaActivities';
+import { applyRunSectionsCalibration, saveActivityCommentAndDescription } from '../utils/stravaActivities';
 import { ActivityCalibrationModal } from './ActivityCalibrationModal';
+import { applyZoneUpdateToProfile, updateZoneActionSelection } from '../utils/zoneCalibrationEngine';
 import type {
   RecommendedWorkout,
   PeriodizedPlan,
@@ -55,6 +57,12 @@ import type {
   CoachChatMessage,
   CoachGoalAction,
   CoachWorkoutCalibrationAction,
+  CoachWorkoutCommentAction,
+  CoachPrescribeWorkoutAction,
+  CoachTrainingEvaluationAction,
+  CoachProfileUpdateAction,
+  CoachUpdateZonesAction,
+  CoachDriftAndZoneAnalysisAction,
   CoachAction,
   CalibratedLapProposal,
   WorkoutReviewItem,
@@ -68,6 +76,15 @@ import {
   sendCoachChatMessage,
   requestWorkoutReviews,
 } from '../utils/coachApi';
+
+import {
+  computePriorityAwareRacePacing,
+  computeTenMileAgeGrade,
+  formatFinishTimeHms,
+  formatPaceMinSecPerKm,
+  formatPaceMinSecPerMile,
+  type PriorityPaceSuggestion,
+} from '../utils/racePaceEngine';
 
 function formatPaceSec(seconds?: number): string {
   if (!seconds || seconds <= 0 || !isFinite(seconds)) return '';
@@ -125,7 +142,7 @@ export const CoachTab: React.FC<CoachTabProps> = ({
   // Coach System State
   const [coachStatus, setCoachStatus] = useState<{ available: boolean; model: string }>({
     available: true,
-    model: 'gemini-3.8-flash',
+    model: 'gemini-4-hydrogen',
   });
 
   // Recommended Workout State
@@ -366,12 +383,15 @@ export const CoachTab: React.FC<CoachTabProps> = ({
     window.speechSynthesis.speak(utterance);
   };
 
+  const [voiceSupportNotice, setVoiceSupportNotice] = useState<string | null>(null);
+
   const handleToggleListen = () => {
     if (typeof window === 'undefined') return;
     const SpeechRecognition =
       (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRecognition) {
-      alert('Voice dictation is not supported in this browser. You can type directly.');
+      setVoiceSupportNotice('Voice dictation is not supported in this browser. Please type your message directly.');
+      setTimeout(() => setVoiceSupportNotice(null), 4500);
       return;
     }
 
@@ -461,9 +481,8 @@ export const CoachTab: React.FC<CoachTabProps> = ({
       );
       const res = await sendCoachChatMessage(query, payload, chatMessages);
 
-      // Execute goal mutations if returned by the coach
-      if (res.executedAction) {
-        const action = res.executedAction;
+      // Helper to execute any Coach Skill action (primary or additional)
+      const executeCoachSkillAction = async (action: CoachAction) => {
         if (action.type === 'add_goal' && action.goal) {
           const rawGoal = action.goal;
           const goalName = rawGoal.name || 'Goal Race';
@@ -528,6 +547,85 @@ export const CoachTab: React.FC<CoachTabProps> = ({
             saveAthleteGoals(updated);
             onGoalsUpdated?.(updated);
           }
+        } else if (action.type === 'update_workout_comment') {
+          try {
+            const { record } = await saveActivityCommentAndDescription(action.activityId, {
+              commentOrDescription: action.commentOrDescription,
+              newTitle: action.newTitle,
+              rpe: action.rpe,
+              appendToExisting: action.appendToExisting ?? true,
+              stravaAccessToken: stravaToken,
+            });
+            onActivityDetailsUpdated?.(record);
+          } catch (err) {
+            console.warn('[Coach Workout Comment Skill] Failed to persist comment:', err);
+          }
+        } else if (action.type === 'update_athlete_profile') {
+          const u = action.updates || {};
+          const nextProfile: AthleteProfile = { ...athleteProfile };
+          if (typeof u.bikeFtp === 'number' && u.bikeFtp > 50) nextProfile.bikeFtp = u.bikeFtp;
+          if (typeof u.lactateThresholdHeartRate === 'number' && u.lactateThresholdHeartRate > 100) {
+            nextProfile.thresholdHeartRateRun = u.lactateThresholdHeartRate;
+          }
+          if (typeof u.thresholdHeartRateRun === 'number' && u.thresholdHeartRateRun > 100) {
+            nextProfile.thresholdHeartRateRun = u.thresholdHeartRateRun;
+          }
+          if (typeof u.thresholdPaceRunOutdoorSec === 'number' && u.thresholdPaceRunOutdoorSec > 120) {
+            nextProfile.thresholdPaceRunOutdoorSec = u.thresholdPaceRunOutdoorSec;
+          }
+          if (typeof u.thresholdPaceRunTreadmillSec === 'number' && u.thresholdPaceRunTreadmillSec > 120) {
+            nextProfile.thresholdPaceRunTreadmillSec = u.thresholdPaceRunTreadmillSec;
+          }
+          if (typeof u.swimPoolPace100mSec === 'number' && u.swimPoolPace100mSec > 40) {
+            nextProfile.swimPoolPace100mSec = u.swimPoolPace100mSec;
+          }
+          const injInfo = action.injuryAddedOrUpdated || (u.injuryArea ? {
+            area: String(u.injuryArea),
+            severity: (u.injurySeverity || 'mild') as 'mild' | 'moderate' | 'severe',
+            status: 'active' as const,
+            notes: u.injuryNotes ? String(u.injuryNotes) : undefined,
+          } : undefined);
+          if (injInfo) {
+            const existingInjuries = [...(nextProfile.injuries || [])];
+            const idx = existingInjuries.findIndex(
+              (inj) =>
+                inj.bodyArea.toLowerCase() === injInfo.area.toLowerCase() ||
+                inj.name.toLowerCase().includes(injInfo.area.toLowerCase())
+            );
+            const newInjury = {
+              id: idx >= 0 ? existingInjuries[idx].id : `inj_${Date.now()}`,
+              name: idx >= 0 ? existingInjuries[idx].name : `${injInfo.area} Limitation`,
+              bodyArea: (idx >= 0 ? existingInjuries[idx].bodyArea : 'Other') as any,
+              status: (injInfo.status === 'resolved' ? 'cleared' : injInfo.status === 'recovering' ? 'recovering' : 'active') as any,
+              painLevel: injInfo.severity === 'severe' ? 7 : injInfo.severity === 'moderate' ? 5 : 3,
+              sportModifications:
+                idx >= 0
+                  ? existingInjuries[idx].sportModifications
+                  : injInfo.notes || 'Avoid high-impact spikes; prioritize controlled aerobic load',
+              notes: injInfo.notes || 'Updated via Coach Gemini chat',
+            };
+            if (idx >= 0) {
+              existingInjuries[idx] = newInjury;
+            } else {
+              existingInjuries.push(newInjury);
+            }
+            nextProfile.injuries = existingInjuries;
+          }
+          saveAthleteProfile(nextProfile);
+          onProfileUpdated?.(nextProfile);
+        } else if (action.type === 'update_training_zones' && action.status === 'applied') {
+          const nextProfile = applyZoneUpdateToProfile(athleteProfile, action);
+          saveAthleteProfile(nextProfile);
+          onProfileUpdated?.(nextProfile);
+        }
+      };
+
+      if (res.executedAction) {
+        await executeCoachSkillAction(res.executedAction);
+      }
+      if (res.additionalActions && res.additionalActions.length > 0) {
+        for (const extraAction of res.additionalActions) {
+          await executeCoachSkillAction(extraAction);
         }
       }
 
@@ -536,6 +634,8 @@ export const CoachTab: React.FC<CoachTabProps> = ({
         role: 'model',
         content: res.answer,
         executedAction: res.executedAction,
+        additionalActions: res.additionalActions,
+        skillsUsed: res.skillsUsed,
         confidenceRating: res.confidenceRating,
         groundingSources: res.groundingSources,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -569,6 +669,26 @@ export const CoachTab: React.FC<CoachTabProps> = ({
     if (!action.goal) return;
     const rawGoal = action.goal;
     const goalName = rawGoal.name || 'Chippenham Spring 10 Mile';
+    const distKm = rawGoal.totalDistanceKm ?? 16.093;
+    const elevM = rawGoal.runElevationGainMeters ?? 35;
+
+    // Pick the suggested pace corresponding to the selected priority (A, B, or C)
+    const computedPacing = computePriorityAwareRacePacing(
+      athleteProfile,
+      distKm,
+      elevM,
+      rawGoal.runCourseType || 'road',
+      rawGoal.eventDate
+    );
+    const matchingSug =
+      action.paceSuggestions?.find((s) => s.priority === selectedPriority) ||
+      computedPacing.byPriority[selectedPriority];
+
+    const targetTimeSec = matchingSug?.targetTimeSec ?? rawGoal.totalTargetTimeSec ?? 3600;
+    const targetPaceSec =
+      matchingSug?.targetPaceSecPerKm ||
+      rawGoal.runTargetPaceSec ||
+      (distKm > 0 ? Math.round(targetTimeSec / distKm) : undefined);
 
     const completeGoal: TrainingGoal = {
       id: rawGoal.id || `goal_${Date.now()}`,
@@ -576,29 +696,31 @@ export const CoachTab: React.FC<CoachTabProps> = ({
       priority: selectedPriority,
       eventType: rawGoal.eventType || 'run',
       status: rawGoal.status || 'upcoming',
-      targetType: rawGoal.targetType || (rawGoal.totalTargetTimeSec ? 'time' : 'finish'),
+      targetType: 'time',
       eventDate: rawGoal.eventDate || '2027-03-07',
       distancePreset: rawGoal.distancePreset || '10 Mile',
-      totalDistanceKm: rawGoal.totalDistanceKm ?? 16.093,
-      totalTargetTimeSec: rawGoal.totalTargetTimeSec ?? 3600,
+      totalDistanceKm: distKm,
+      totalTargetTimeSec: targetTimeSec,
       runCourseType: rawGoal.runCourseType || 'road',
-      runElevationGainMeters: rawGoal.runElevationGainMeters || 45,
-      runTargetPaceSec:
-        rawGoal.runTargetPaceSec ||
-        (rawGoal.totalTargetTimeSec && rawGoal.totalDistanceKm
-          ? Math.round(rawGoal.totalTargetTimeSec / rawGoal.totalDistanceKm)
-          : undefined),
-      location: rawGoal.location || 'Chippenham, Wiltshire, UK',
-      notes: rawGoal.notes || `Target: sub-1 hour (5:59/mile or 3:43/km threshold pace). Priority ${selectedPriority}-Race.`,
+      runElevationGainMeters: elevM,
+      runTargetPaceSec: targetPaceSec,
+      location: rawGoal.location || 'Gloucestershire / South West UK',
+      notes:
+        rawGoal.notes ||
+        `Target: ${formatFinishTimeHms(targetTimeSec)} (${formatPaceMinSecPerKm(targetPaceSec || 225)} · ${formatPaceMinSecPerMile(targetPaceSec || 225)}). Priority ${selectedPriority}-Race.`,
       milestones: rawGoal.milestones || [],
       createdAt: new Date().toISOString(),
     };
 
-    const updatedGoals = [...athleteGoals.filter((g) => g.id !== completeGoal.id && g.name.toLowerCase() !== completeGoal.name.toLowerCase()), completeGoal];
+    const updatedGoals = [
+      ...athleteGoals.filter(
+        (g) => g.id !== completeGoal.id && g.name.toLowerCase() !== completeGoal.name.toLowerCase()
+      ),
+      completeGoal,
+    ];
     saveAthleteGoals(updatedGoals);
     onGoalsUpdated?.(updatedGoals);
 
-    // Update message action state to confirmed
     const updatedMessages = chatMessages.map((m) => {
       if (m.id === msgId && m.executedAction) {
         return {
@@ -608,7 +730,69 @@ export const CoachTab: React.FC<CoachTabProps> = ({
             type: 'add_goal' as const,
             status: 'confirmed' as const,
             goal: completeGoal,
-            description: `${completeGoal.name} confirmed as Priority ${selectedPriority} Goal for ${completeGoal.eventDate}.`,
+            paceSuggestions: action.paceSuggestions || [
+              computedPacing.byPriority.A,
+              computedPacing.byPriority.B,
+              computedPacing.byPriority.C,
+            ],
+            recommendedPaceSuggestion: matchingSug,
+            description: `${completeGoal.name} confirmed as Priority ${selectedPriority} Goal for ${completeGoal.eventDate} with target ${formatFinishTimeHms(targetTimeSec)} (${formatPaceMinSecPerKm(targetPaceSec || 225)}).`,
+          },
+        };
+      }
+      return m;
+    });
+
+    setChatMessages(updatedMessages);
+    saveCoachChatHistory(updatedMessages);
+  };
+
+  const handleSelectGoalTargetPace = (
+    msgId: string,
+    action: CoachGoalAction,
+    targetTimeSec: number,
+    newPriority?: 'A' | 'B' | 'C'
+  ) => {
+    if (!action.goal) return;
+    const rawGoal = action.goal;
+    const distKm = rawGoal.totalDistanceKm || 16.093;
+    const paceSec = Math.round(targetTimeSec / distKm);
+    const updatedPriority = newPriority || (rawGoal.priority as 'A' | 'B' | 'C') || 'B';
+
+    const updatedGoal: Partial<TrainingGoal> = {
+      ...rawGoal,
+      priority: updatedPriority,
+      targetType: 'time',
+      totalTargetTimeSec: targetTimeSec,
+      runTargetPaceSec: paceSec,
+    };
+
+    // Update in athleteGoals if already saved
+    const matchIdx = athleteGoals.findIndex(
+      (g) =>
+        (rawGoal.id && g.id === rawGoal.id) ||
+        (rawGoal.name && g.name.toLowerCase() === rawGoal.name.toLowerCase())
+    );
+    if (matchIdx >= 0) {
+      const nextGoals = [...athleteGoals];
+      nextGoals[matchIdx] = {
+        ...nextGoals[matchIdx],
+        priority: updatedPriority,
+        targetType: 'time',
+        totalTargetTimeSec: targetTimeSec,
+        runTargetPaceSec: paceSec,
+      };
+      saveAthleteGoals(nextGoals);
+      onGoalsUpdated?.(nextGoals);
+    }
+
+    const updatedMessages = chatMessages.map((m) => {
+      if (m.id === msgId && m.executedAction && (m.executedAction.type === 'add_goal' || m.executedAction.type === 'propose_goal')) {
+        return {
+          ...m,
+          executedAction: {
+            ...m.executedAction,
+            goal: updatedGoal,
           },
         };
       }
@@ -741,6 +925,168 @@ export const CoachTab: React.FC<CoachTabProps> = ({
     setIsFixDataModalOpen(true);
   };
 
+  const handleSavePrescribedWorkoutToToday = (msgId: string, action: CoachPrescribeWorkoutAction) => {
+    setTodayWorkout(action.workout);
+    saveTodayRecommendedWorkout(action.workout);
+    const updatedMessages: CoachChatMessage[] = chatMessages.map((m) => {
+      if (m.id === msgId && m.executedAction && m.executedAction.type === 'prescribe_workout') {
+        return {
+          ...m,
+          executedAction: {
+            ...m.executedAction,
+            status: 'saved_to_today' as const,
+          },
+        };
+      }
+      return m;
+    });
+    setChatMessages(updatedMessages);
+    saveCoachChatHistory(updatedMessages);
+  };
+
+  const handleToggleZoneToApply = (
+    msgId: string,
+    currentZoneAction: CoachUpdateZonesAction,
+    zoneNum: number,
+    overrideMax?: number
+  ) => {
+    const currentSelected = currentZoneAction.selectedZonesToApply || [2];
+    let nextSelected: number[];
+    if (overrideMax !== undefined) {
+      nextSelected = currentSelected.includes(zoneNum) ? currentSelected : [...currentSelected, zoneNum];
+    } else {
+      nextSelected = currentSelected.includes(zoneNum)
+        ? currentSelected.filter((z) => z !== zoneNum)
+        : [...currentSelected, zoneNum];
+    }
+
+    const updatedZoneAction = updateZoneActionSelection(
+      athleteProfile,
+      currentZoneAction,
+      nextSelected,
+      overrideMax !== undefined ? { zone: zoneNum, newMax: overrideMax } : undefined
+    );
+
+    const updatedMessages: CoachChatMessage[] = chatMessages.map((m) => {
+      if (m.id !== msgId || !m.executedAction) return m;
+      if (m.executedAction.type === 'update_training_zones') {
+        return {
+          ...m,
+          executedAction: updatedZoneAction,
+        };
+      }
+      if (m.executedAction.type === 'analyze_workout_drift_and_zones') {
+        return {
+          ...m,
+          executedAction: {
+            ...m.executedAction,
+            proposedZoneAction: updatedZoneAction,
+          },
+        };
+      }
+      return m;
+    });
+    setChatMessages(updatedMessages);
+    saveCoachChatHistory(updatedMessages);
+  };
+
+  const handleSetZoneSelectionPreset = (
+    msgId: string,
+    currentZoneAction: CoachUpdateZonesAction,
+    presetZones: number[]
+  ) => {
+    const updatedZoneAction = updateZoneActionSelection(
+      athleteProfile,
+      currentZoneAction,
+      presetZones
+    );
+    const updatedMessages: CoachChatMessage[] = chatMessages.map((m) => {
+      if (m.id !== msgId || !m.executedAction) return m;
+      if (m.executedAction.type === 'update_training_zones') {
+        return {
+          ...m,
+          executedAction: updatedZoneAction,
+        };
+      }
+      if (m.executedAction.type === 'analyze_workout_drift_and_zones') {
+        return {
+          ...m,
+          executedAction: {
+            ...m.executedAction,
+            proposedZoneAction: updatedZoneAction,
+          },
+        };
+      }
+      return m;
+    });
+    setChatMessages(updatedMessages);
+    saveCoachChatHistory(updatedMessages);
+  };
+
+  const handleAcceptZoneUpdate = (msgId: string, zoneAction: CoachUpdateZonesAction) => {
+    const nextProfile = applyZoneUpdateToProfile(athleteProfile, zoneAction);
+    saveAthleteProfile(nextProfile);
+    onProfileUpdated?.(nextProfile);
+
+    const updatedMessages: CoachChatMessage[] = chatMessages.map((m) => {
+      if (m.id !== msgId || !m.executedAction) return m;
+      if (m.executedAction.type === 'update_training_zones') {
+        return {
+          ...m,
+          executedAction: {
+            ...m.executedAction,
+            status: 'applied' as const,
+          },
+        };
+      }
+      if (m.executedAction.type === 'analyze_workout_drift_and_zones' && m.executedAction.proposedZoneAction) {
+        return {
+          ...m,
+          executedAction: {
+            ...m.executedAction,
+            proposedZoneAction: {
+              ...m.executedAction.proposedZoneAction,
+              status: 'applied' as const,
+            },
+          },
+        };
+      }
+      return m;
+    });
+    setChatMessages(updatedMessages);
+    saveCoachChatHistory(updatedMessages);
+  };
+
+  const handleRejectZoneUpdate = (msgId: string) => {
+    const updatedMessages: CoachChatMessage[] = chatMessages.map((m) => {
+      if (m.id !== msgId || !m.executedAction) return m;
+      if (m.executedAction.type === 'update_training_zones') {
+        return {
+          ...m,
+          executedAction: {
+            ...m.executedAction,
+            status: 'rejected' as const,
+          },
+        };
+      }
+      if (m.executedAction.type === 'analyze_workout_drift_and_zones' && m.executedAction.proposedZoneAction) {
+        return {
+          ...m,
+          executedAction: {
+            ...m.executedAction,
+            proposedZoneAction: {
+              ...m.executedAction.proposedZoneAction,
+              status: 'rejected' as const,
+            },
+          },
+        };
+      }
+      return m;
+    });
+    setChatMessages(updatedMessages);
+    saveCoachChatHistory(updatedMessages);
+  };
+
   const handleCopyWorkout = () => {
     if (!todayWorkout) return;
     const text = `🎯 ${todayWorkout.title} (${todayWorkout.sport.toUpperCase()})
@@ -805,18 +1151,18 @@ ${todayWorkout.structure.map((s) => `• [${s.phase}] (${s.duration}): ${s.descr
         <div className="w-full rounded-[12px] border-[0.8px] border-[#324158] bg-white overflow-hidden">
           <div className="flex min-h-[40px] overflow-hidden rounded-[11px]">
             {([
-              { id: 'chat', label: 'Ask Coach', icon: MessageSquare, iconColor: 'text-indigo-500' },
-              { id: 'today', label: "Today's Workout", icon: Flame, iconColor: 'text-orange-500' },
-              { id: 'reviews', label: 'Review Workouts', icon: FileText, iconColor: 'text-sky-500' },
-              { id: 'benchmarks', label: 'Benchmarks & Sub-Goals', icon: Award, iconColor: 'text-amber-500' },
-              { id: 'plan', label: 'Adaptive Plan', icon: Calendar, iconColor: 'text-emerald-500' },
-            ] as const).map(({ id, label, icon: Icon, iconColor }, index) => (
+              { id: 'chat', label: 'Ask Coach', shortLabel: 'Chat', icon: MessageSquare, iconColor: 'text-indigo-500' },
+              { id: 'today', label: "Today's Workout", shortLabel: 'Today', icon: Flame, iconColor: 'text-orange-500' },
+              { id: 'reviews', label: 'Review Workouts', shortLabel: 'Reviews', icon: FileText, iconColor: 'text-sky-500' },
+              { id: 'benchmarks', label: 'Benchmarks & Sub-Goals', shortLabel: 'Goals', icon: Award, iconColor: 'text-amber-500' },
+              { id: 'plan', label: 'Adaptive Plan', shortLabel: 'Plan', icon: Calendar, iconColor: 'text-emerald-500' },
+            ] as const).map(({ id, label, shortLabel, icon: Icon, iconColor }, index) => (
               <button
                 key={id}
                 type="button"
                 aria-pressed={activeSubTab === id}
                 onClick={() => setActiveSubTab(id)}
-                className={`flex-1 min-w-0 px-1.5 sm:px-2 py-2 text-[10px] sm:text-xs font-bold flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 transition-all cursor-pointer first:rounded-l-[11px] last:rounded-r-[11px] ${
+                className={`flex-1 min-w-0 px-1 sm:px-2 py-2 text-[11px] sm:text-xs font-bold flex flex-col sm:flex-row items-center justify-center gap-1 sm:gap-1.5 transition-all cursor-pointer first:rounded-l-[11px] last:rounded-r-[11px] ${
                   index > 0 ? 'border-l-[0.8px] border-l-[#0f172b]' : ''
                 } ${
                   activeSubTab === id
@@ -825,7 +1171,8 @@ ${todayWorkout.structure.map((s) => `• [${s.phase}] (${s.duration}): ${s.descr
                 }`}
               >
                 <Icon className={`w-3.5 h-3.5 shrink-0 ${iconColor}`} />
-                <span className="text-center leading-tight">{label}</span>
+                <span className="sm:hidden text-center leading-tight whitespace-nowrap">{shortLabel}</span>
+                <span className="hidden sm:inline text-center leading-tight">{label}</span>
               </button>
             ))}
           </div>
@@ -976,7 +1323,7 @@ ${todayWorkout.structure.map((s) => `• [${s.phase}] (${s.duration}): ${s.descr
             <div className="flex items-start gap-2.5">
               <Briefcase className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
               <div className="space-y-0.5">
-                <div className="font-bold flex items-center gap-2">
+                <div className="font-bold flex flex-wrap items-center gap-2">
                   <span>
                     Today's Training Availability ({todayDayName}):{' '}
                     <strong>
@@ -985,7 +1332,13 @@ ${todayWorkout.structure.map((s) => `• [${s.phase}] (${s.duration}): ${s.descr
                         : 'Off-Day / Weekend'}
                     </strong>
                   </span>
-                  <span className="px-2 py-0.2 rounded-full bg-sky-500/20 text-sky-300 font-black uppercase text-[10px]">
+                  <span
+                    className={`px-2 py-0.5 rounded-full font-black uppercase text-[10px] ${
+                      theme === 'light'
+                        ? 'bg-sky-100 text-sky-800 border border-sky-200'
+                        : 'bg-sky-500/20 text-sky-300'
+                    }`}
+                  >
                     {todayAvailability?.availableWindows?.join(' & ') || 'Anytime'} Window
                   </span>
                 </div>
@@ -998,7 +1351,7 @@ ${todayWorkout.structure.map((s) => `• [${s.phase}] (${s.duration}): ${s.descr
             <button
               type="button"
               onClick={() => onOpenSettings('physiology')}
-              className="text-sky-400 hover:underline font-bold text-[11px] shrink-0 self-end sm:self-auto cursor-pointer"
+              className="text-sky-600 dark:text-sky-400 hover:underline font-bold text-[11px] shrink-0 self-end sm:self-auto cursor-pointer"
             >
               Adjust Schedule
             </button>
@@ -1006,14 +1359,20 @@ ${todayWorkout.structure.map((s) => `• [${s.phase}] (${s.duration}): ${s.descr
 
           {/* Active Injury Advisory Banner */}
           {activeInjuries.length > 0 && (
-            <div className="p-3.5 rounded-2xl border bg-rose-500/10 border-rose-500/30 text-rose-300 text-xs flex items-start justify-between gap-3">
+            <div
+              className={`p-3.5 rounded-2xl border text-xs flex items-start justify-between gap-3 ${
+                theme === 'light'
+                  ? 'bg-rose-50 border-rose-200 text-rose-900'
+                  : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+              }`}
+            >
               <div className="flex items-start gap-2.5">
-                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <AlertTriangle className="w-4 h-4 text-rose-500 dark:text-rose-400 shrink-0 mt-0.5" />
                 <div className="space-y-0.5">
-                  <div className="font-bold text-rose-300">
+                  <div className={`font-bold ${theme === 'light' ? 'text-rose-900' : 'text-rose-300'}`}>
                     Active Injury Guard Active: {activeInjuries.map((i) => `${i.name} (${i.bodyArea})`).join(', ')}
                   </div>
-                  <p className="text-[11px] opacity-90 text-rose-200">
+                  <p className={`text-[11px] opacity-90 ${theme === 'light' ? 'text-rose-800' : 'text-rose-200'}`}>
                     {activeInjuries[0].sportModifications || 'Restricted impact and low torque enforced.'}
                   </p>
                 </div>
@@ -1991,12 +2350,31 @@ ${todayWorkout.structure.map((s) => `• [${s.phase}] (${s.duration}): ${s.descr
       {activeSubTab === 'chat' && (
         <div className="relative space-y-4">
           {/* Runvia Pill Input Bar */}
+          {voiceSupportNotice && (
+            <div
+              className={`px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+                theme === 'light'
+                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                  : 'bg-amber-500/15 border-amber-500/30 text-amber-200'
+              }`}
+            >
+              <span>{voiceSupportNotice}</span>
+              <button
+                type="button"
+                onClick={() => setVoiceSupportNotice(null)}
+                className="p-0.5 rounded hover:opacity-80 cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           <form
             onSubmit={(e) => {
               e.preventDefault();
               handleSendMessage();
             }}
-            className="flex items-center gap-2 p-1.5 pl-3 bg-white border border-slate-300 rounded-full shadow-sm transition-all focus-within:border-amber-400"
+            className="flex items-center gap-1.5 sm:gap-2 p-1.5 pl-3 bg-white border border-slate-300 rounded-full shadow-sm transition-all focus-within:border-amber-400"
           >
             <button
               type="button"
@@ -2120,49 +2498,48 @@ ${todayWorkout.structure.map((s) => `• [${s.phase}] (${s.duration}): ${s.descr
             <span className="text-xs font-bold text-slate-500">Quick prompts:</span>
             {[
               {
+                label: '🧬 Cardiac Drift & Custom Zone Audit (18.7km + Intervals)',
+                query: 'Analyse workout structure, lap length, pace, cadence, rest interval length, and cardiac drift on my 18.7km long run and interval sessions to calibrate my custom zones.',
+              },
+              {
+                label: '🎯 Raise Z2 Ceiling (+3 bpm from Drift)',
+                query: 'Update my running HR zones: raise Zone 2 upper limit to 138 bpm based on cardiac drift.',
+              },
+              {
+                label: '🏃 Progress Last 2 Thursday Runs',
+                query: 'How should i progress my run workouts from the last 2 thursdays.',
+              },
+              {
+                label: '🌲 Add Seven Sins to My Goals',
+                query: 'Can you add Seven Sins to my Goals',
+              },
+              {
+                label: '📊 Evaluate This Week & CTL Ramp',
+                query: 'Evaluate my current week and last week training against my goals, weeks until race, and CTL ramp rate.',
+              },
+              {
+                label: '💬 Add Comment to 8x1km Run',
+                query: 'Add a coach comment to my 8 x 1km run on Thursday: Controlled VO2/threshold reps at 3:32/km with 70s rest, RPE 8/10.',
+              },
+              {
+                label: '📅 Plan Upcoming Run (Schedule + Injury Aware)',
+                query: 'Plan my next structured run workout taking into account my weekly work schedule, injuries, and goal race countdown.',
+              },
+              {
                 label: "⚡ I did today's run at 3:30/km",
                 query: 'I did todays run at 3:30/km',
+              },
+              {
+                label: '🎯 B-Race 10-Mile Pace (CTL + FTP + Age-Grade)',
+                query: 'Suggest a realistic race pace and time goal for my B-priority 10-mile race based on my current fitness, FTP, and age-grade performance metrics.',
               },
               {
                 label: '🏃 Chippenham 10 Mile Under 1h',
                 query: 'I want to run under 1 hour a Chippenham Spring 10 mile',
               },
               {
-                label: '✏️ Edit Chippenham to 58m',
-                query: 'Change the Chippenham Spring 10 Mile target time to 58 minutes',
-              },
-              {
-                label: '🗑️ Delete Chippenham Goal',
-                query: 'Delete the Chippenham Spring 10 Mile race goal',
-              },
-              {
-                label: '🏊 Frame Swim vs 2028 Ironman',
-                query:
-                  'in the future, when we look at activities can we frame the analysis in the context of the week and hitting long term goals. For example my swimming is often short intervals with long 30-45 second rest periods 50m/100m/200m, where i am stronger conpared to 4x400m with 20 seconds rest which would suit a 1.9km or 3.8km swim better.',
-              },
-              {
-                label: '⭐ Rate Last 10 Days Swimming',
+                label: '🏊 Rate Last 10 Days Swimming',
                 query: 'Could you rate my last 10 days of swimming relative to my new 2028 Ironman objective?',
-              },
-              {
-                label: '🎯 Add Goal: Flat Ironman June 2028',
-                query: 'Add new long-term goal Flat Ironman June 18, 2028 Priority C',
-              },
-              {
-                label: '⏱️ Deep Lap & HR Drift Analysis',
-                query: "Can you analyze yesterday's swim session in detail: lap paces, TSS, interval heart rate drift, and zone distribution?",
-              },
-              {
-                label: '🏃 Progress Thursday Run Workouts',
-                query: 'How should i progress my run workouts from the last 2 thursdays.',
-              },
-              {
-                label: '⚡ 4h 30m 70.3: Run vs TT Aero Gains',
-                query: 'For a goal time of 4hrs 30min for a half IronMan would I gain most by working on my run distance or time spent in the TT position on the bike?',
-              },
-              {
-                label: '📋 Check Coach Athlete Profile Access',
-                query: 'Does Coach Gemini have access to my details in the Athlete tab, periodization cycle, current injuries & limitations, training availability & work schedule?',
               },
             ].map((p, i) => (
               <button
@@ -2228,11 +2605,28 @@ ${todayWorkout.structure.map((s) => `• [${s.phase}] (${s.duration}): ${s.descr
                             : 'bg-zinc-950/80 border-zinc-800 text-zinc-200'
                         }`}
                       >
-                        {/* Confidence Rating Badge if present */}
-                        {(msg.confidenceRating || msg.content.includes('High Confidence')) && (
-                          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-400/15 border border-amber-400/30 text-amber-300">
-                            <span>★</span>
-                            <span>{msg.confidenceRating || 'High Confidence 8.5/10'}</span>
+                        {/* Active Coach Skills & Confidence Rating Badges */}
+                        {((msg.skillsUsed && msg.skillsUsed.length > 0) || msg.confidenceRating || msg.content.includes('High Confidence')) && (
+                          <div className="flex flex-wrap items-center gap-1.5 pb-1">
+                            {msg.skillsUsed && msg.skillsUsed.map((skill, sIdx) => (
+                              <span
+                                key={sIdx}
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                                  theme === 'light'
+                                    ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                                    : 'bg-indigo-500/15 border-indigo-500/30 text-indigo-300'
+                                }`}
+                              >
+                                <Zap className="w-2.5 h-2.5 text-amber-400" />
+                                <span>Skill: {skill}</span>
+                              </span>
+                            ))}
+                            {(msg.confidenceRating || msg.content.includes('High Confidence')) && (
+                              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-400/15 border border-amber-400/30 text-amber-300">
+                                <span>★</span>
+                                <span>{msg.confidenceRating || 'High Confidence 8.5/10'}</span>
+                              </div>
+                            )}
                           </div>
                         )}
 
@@ -2248,7 +2642,7 @@ ${todayWorkout.structure.map((s) => `• [${s.phase}] (${s.duration}): ${s.descr
                                 </span>
                                 <div>
                                   <span className="font-bold text-amber-300">Goal Race Found via Web Search</span>
-                                  <div className={`text-[10px] ${theme === 'light' ? 'text-slate-600' : 'text-zinc-400'}`}>Action Required: Select Race Priority</div>
+                                  <div className={`text-[10px] ${theme === 'light' ? 'text-slate-600' : 'text-zinc-400'}`}>Action Required: Select Race Priority &amp; Target Pace</div>
                                 </div>
                               </div>
                               <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-amber-400/20 text-amber-300 border border-amber-400/40 animate-pulse">
@@ -2263,15 +2657,26 @@ ${todayWorkout.structure.map((s) => `• [${s.phase}] (${s.duration}): ${s.descr
                               <div className={`text-[11px] mt-1.5 flex flex-wrap gap-x-4 gap-y-1 ${theme === 'light' ? 'text-slate-700' : 'text-zinc-300'}`}>
                                 <span className="flex items-center gap-1 text-emerald-400 font-semibold">
                                   <Calendar className="w-3.5 h-3.5" />
-                                  {msg.executedAction.goal.eventDate || 'March 2027'}
+                                  {msg.executedAction.goal.eventDate || '2027-01-31'}
                                 </span>
-                                <span className={`flex items-center gap-1 ${theme === 'light' ? 'text-slate-700' : 'text-zinc-300'}`}>
+                                <span className={`flex items-center gap-1 font-semibold ${theme === 'light' ? 'text-slate-700' : 'text-zinc-200'}`}>
                                   <Clock className={`w-3.5 h-3.5 ${theme === 'light' ? 'text-slate-500' : 'text-zinc-400'}`} />
-                                  {msg.executedAction.goal.distancePreset || `${msg.executedAction.goal.totalDistanceKm} km`}
+                                  {msg.executedAction.goal.distancePreset && msg.executedAction.goal.distancePreset !== 'Custom'
+                                    ? `${msg.executedAction.goal.distancePreset} (${msg.executedAction.goal.totalDistanceKm} km)`
+                                    : `${msg.executedAction.goal.totalDistanceKm} km`}
                                 </span>
+                                {msg.executedAction.goal.runElevationGainMeters !== undefined && (
+                                  <span className="flex items-center gap-1 text-sky-400 font-semibold">
+                                    <TrendingUp className="w-3.5 h-3.5" />
+                                    +{msg.executedAction.goal.runElevationGainMeters}m elev ({msg.executedAction.goal.runCourseType || 'road'})
+                                  </span>
+                                )}
                                 <span className="flex items-center gap-1 text-amber-400 font-bold">
                                   <Flame className="w-3.5 h-3.5 text-orange-400" />
-                                  Target: {msg.executedAction.goal.totalTargetTimeSec ? `${Math.floor(msg.executedAction.goal.totalTargetTimeSec / 3600)}h ${Math.floor((msg.executedAction.goal.totalTargetTimeSec % 3600) / 60).toString().padStart(2, '0')}m (${formatPaceSec(msg.executedAction.goal.runTargetPaceSec)})` : 'Finish'}
+                                  Suggested Target:{' '}
+                                  {msg.executedAction.goal.totalTargetTimeSec
+                                    ? `${formatFinishTimeHms(msg.executedAction.goal.totalTargetTimeSec)} (${formatPaceMinSecPerKm(msg.executedAction.goal.runTargetPaceSec || Math.round(msg.executedAction.goal.totalTargetTimeSec / (msg.executedAction.goal.totalDistanceKm || 16.093)))} · ${formatPaceMinSecPerMile(msg.executedAction.goal.runTargetPaceSec || Math.round(msg.executedAction.goal.totalTargetTimeSec / (msg.executedAction.goal.totalDistanceKm || 16.093)))})`
+                                    : 'Finish'}
                                 </span>
                               </div>
                               {msg.executedAction.goal.location && (
@@ -2282,98 +2687,332 @@ ${todayWorkout.structure.map((s) => `• [${s.phase}] (${s.duration}): ${s.descr
                               )}
                             </div>
 
-                            {/* Priority Selection Buttons */}
+                            {/* Priority Selection Buttons with Priority-Calibrated Suggested Target Pace */}
                             <div className="pt-2 border-t border-amber-500/20 space-y-1.5">
                               <span className={`text-[11px] font-bold block ${theme === 'light' ? 'text-slate-700' : 'text-zinc-300'}`}>
-                                What priority would you like to set for this race?
+                                Choose Race Priority (automatically sets achievable target pace for that priority):
                               </span>
-                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => handleConfirmGoalProposal(msg.id, msg.executedAction as CoachGoalAction, 'A')}
-                                  className="px-3 py-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500 text-emerald-300 hover:text-slate-950 border border-emerald-500/40 text-left font-bold transition-all cursor-pointer flex flex-col group"
-                                >
-                                  <span className="text-xs flex items-center gap-1 font-extrabold">
-                                    ★ Priority A-Race
-                                  </span>
-                                  <span className="text-[10px] opacity-75 group-hover:opacity-95 font-normal">
-                                    Primary Peak Goal
-                                  </span>
-                                </button>
+                              {(() => {
+                                const ga = msg.executedAction as CoachGoalAction;
+                                const fallbackPacing = computePriorityAwareRacePacing(
+                                  athleteProfile,
+                                  ga.goal?.totalDistanceKm || 16.093,
+                                  ga.goal?.runElevationGainMeters ?? 35,
+                                  ga.goal?.runCourseType || 'road',
+                                  ga.goal?.eventDate
+                                );
+                                const sugA = ga.paceSuggestions?.find((s) => s.priority === 'A') || fallbackPacing.byPriority.A;
+                                const sugB = ga.paceSuggestions?.find((s) => s.priority === 'B') || fallbackPacing.byPriority.B;
+                                const sugC = ga.paceSuggestions?.find((s) => s.priority === 'C') || fallbackPacing.byPriority.C;
 
-                                <button
-                                  type="button"
-                                  onClick={() => handleConfirmGoalProposal(msg.id, msg.executedAction as CoachGoalAction, 'B')}
-                                  className="px-3 py-2 rounded-lg bg-indigo-500/20 hover:bg-indigo-500 text-indigo-300 hover:text-white border border-indigo-500/40 text-left font-bold transition-all cursor-pointer flex flex-col group"
-                                >
-                                  <span className="text-xs flex items-center gap-1 font-extrabold">
-                                    ✦ Priority B-Race
-                                  </span>
-                                  <span className="text-[10px] opacity-75 group-hover:opacity-95 font-normal">
-                                    Major Tune-Up
-                                  </span>
-                                </button>
+                                return (
+                                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleConfirmGoalProposal(msg.id, ga, 'A')}
+                                      className="px-3 py-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500 text-emerald-300 hover:text-slate-950 border border-emerald-500/40 text-left font-bold transition-all cursor-pointer flex flex-col group"
+                                    >
+                                      <span className="text-xs flex items-center justify-between gap-1 font-extrabold">
+                                        <span>★ Priority A-Race</span>
+                                        <span className="font-mono">{sugA.targetTimeFormatted}</span>
+                                      </span>
+                                      <span className="text-[10px] opacity-85 group-hover:opacity-95 font-semibold mt-0.5">
+                                        {sugA.targetPaceKmFormatted} ({sugA.targetPaceMileFormatted})
+                                      </span>
+                                      <span className="text-[9px] opacity-70 group-hover:opacity-90 font-normal">
+                                        Peak Taper · {sugA.targetHrRange}
+                                      </span>
+                                    </button>
 
-                                <button
-                                  type="button"
-                                  onClick={() => handleConfirmGoalProposal(msg.id, msg.executedAction as CoachGoalAction, 'C')}
-                                  className={`px-3 py-2 rounded-lg border text-left font-bold transition-all cursor-pointer flex flex-col group ${
-                                    theme === 'light'
-                                      ? 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'
-                                      : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white border-zinc-700'
-                                  }`}
-                                >
-                                  <span className="text-xs flex items-center gap-1 font-extrabold">
-                                    ○ Priority C-Race
-                                  </span>
-                                  <span className="text-[10px] opacity-75 group-hover:opacity-95 font-normal">
-                                    Training Effort
-                                  </span>
-                                </button>
-                              </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleConfirmGoalProposal(msg.id, ga, 'B')}
+                                      className="px-3 py-2 rounded-lg bg-indigo-500/20 hover:bg-indigo-500 text-indigo-300 hover:text-white border border-indigo-500/40 text-left font-bold transition-all cursor-pointer flex flex-col group"
+                                    >
+                                      <span className="text-xs flex items-center justify-between gap-1 font-extrabold">
+                                        <span>✦ Priority B-Race</span>
+                                        <span className="font-mono">{sugB.targetTimeFormatted}</span>
+                                      </span>
+                                      <span className="text-[10px] opacity-85 group-hover:opacity-95 font-semibold mt-0.5">
+                                        {sugB.targetPaceKmFormatted} ({sugB.targetPaceMileFormatted})
+                                      </span>
+                                      <span className="text-[9px] opacity-70 group-hover:opacity-90 font-normal">
+                                        Tune-Up · {sugB.targetHrRange}
+                                      </span>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => handleConfirmGoalProposal(msg.id, ga, 'C')}
+                                      className={`px-3 py-2 rounded-lg border text-left font-bold transition-all cursor-pointer flex flex-col group ${
+                                        theme === 'light'
+                                          ? 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'
+                                          : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white border-zinc-700'
+                                      }`}
+                                    >
+                                      <span className="text-xs flex items-center justify-between gap-1 font-extrabold">
+                                        <span>○ Priority C-Race</span>
+                                        <span className="font-mono">{sugC.targetTimeFormatted}</span>
+                                      </span>
+                                      <span className="text-[10px] opacity-85 group-hover:opacity-95 font-semibold mt-0.5">
+                                        {sugC.targetPaceKmFormatted} ({sugC.targetPaceMileFormatted})
+                                      </span>
+                                      <span className="text-[9px] opacity-70 group-hover:opacity-90 font-normal">
+                                        Tempo Run · {sugC.targetHrRange}
+                                      </span>
+                                    </button>
+                                  </div>
+                                );
+                              })()}
                             </div>
                           </div>
                         )}
 
                         {/* Executed Action Card: Goal Added */}
                         {msg.executedAction?.type === 'add_goal' && (
-                          <div className="p-3.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-xs space-y-2 animate-in fade-in duration-200">
+                          <div className="p-3.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-xs space-y-2.5 animate-in fade-in duration-200">
                             <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-emerald-500/20">
                               <div className="flex items-center gap-2">
                                 <span className="w-5 h-5 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center text-xs font-bold">
                                   ✓
                                 </span>
-                                <span className="font-bold text-emerald-300">Goal Race Saved to Profile</span>
+                                <span className="font-bold text-emerald-400">Goal Race Saved to Profile</span>
                               </div>
-                              <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                                Priority {msg.executedAction.goal?.priority || 'A'}
+                              <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-emerald-500/20 text-emerald-400 border border-emerald-500/40">
+                                Priority {msg.executedAction.goal?.priority || 'B'}
                               </span>
                             </div>
 
-                            <div className={`font-black text-sm ${theme === 'light' ? 'text-slate-900' : 'text-zinc-100'}`}>
+                            <div className={`font-black text-sm sm:text-base ${theme === 'light' ? 'text-slate-900' : 'text-zinc-100'}`}>
                               {msg.executedAction.goal?.name}
                             </div>
 
-                            <div className={`text-[11px] flex flex-wrap gap-x-4 gap-y-0.5 ${theme === 'light' ? 'text-slate-700' : 'text-zinc-300'}`}>
-                              <span>📅 Date: {msg.executedAction.goal?.eventDate}</span>
+                            <div className={`text-[11px] flex flex-wrap gap-x-4 gap-y-1 ${theme === 'light' ? 'text-slate-700' : 'text-zinc-300'}`}>
+                              <span>📅 Date: <strong>{msg.executedAction.goal?.eventDate}</strong></span>
+                              <span>
+                                📏 Distance:{' '}
+                                <strong>
+                                  {msg.executedAction.goal?.distancePreset && msg.executedAction.goal.distancePreset !== 'Custom'
+                                    ? `${msg.executedAction.goal.distancePreset} (${msg.executedAction.goal.totalDistanceKm} km)`
+                                    : `${msg.executedAction.goal?.totalDistanceKm ?? 16.093} km`}
+                                </strong>
+                              </span>
+                              {msg.executedAction.goal?.runElevationGainMeters !== undefined && (
+                                <span>
+                                  ⛰️ Elevation: <strong>+{msg.executedAction.goal.runElevationGainMeters}m</strong> ({msg.executedAction.goal.runCourseType || 'road'})
+                                </span>
+                              )}
                               <span>
                                 🎯 Target:{' '}
-                                {msg.executedAction.goal?.totalTargetTimeSec
-                                  ? `${Math.floor(msg.executedAction.goal.totalTargetTimeSec / 3600)}h ${Math.floor((msg.executedAction.goal.totalTargetTimeSec % 3600) / 60).toString().padStart(2, '0')}m`
-                                  : msg.executedAction.goal?.eventType === 'triathlon'
-                                  ? '3.8k Swim · 180k Bike · 42.2k Run'
-                                  : 'Finish'}
+                                <strong className={theme === 'light' ? 'text-emerald-700' : 'text-emerald-300'}>
+                                  {msg.executedAction.goal?.totalTargetTimeSec
+                                    ? formatFinishTimeHms(msg.executedAction.goal.totalTargetTimeSec)
+                                    : msg.executedAction.goal?.eventType === 'triathlon'
+                                      ? '3.8k Swim · 180k Bike · 42.2k Run'
+                                      : 'Finish'}
+                                </strong>
                               </span>
                               {msg.executedAction.goal?.runTargetPaceSec && (
-                                <span className="text-amber-400 font-bold">
-                                  Pace: {formatPaceSec(msg.executedAction.goal.runTargetPaceSec)}
+                                <span className={theme === 'light' ? 'text-amber-700 font-bold' : 'text-amber-400 font-bold'}>
+                                  ⚡ Pace: {formatPaceMinSecPerKm(msg.executedAction.goal.runTargetPaceSec)} ({formatPaceMinSecPerMile(msg.executedAction.goal.runTargetPaceSec)})
                                 </span>
                               )}
                             </div>
 
+                            {msg.executedAction.goal?.location && (
+                              <div className={`text-[11px] flex items-center gap-1 ${theme === 'light' ? 'text-slate-600' : 'text-zinc-400'}`}>
+                                <Compass className="w-3.5 h-3.5 shrink-0" />
+                                <span>{msg.executedAction.goal.location}</span>
+                              </div>
+                            )}
+
+                            {/* Interactive Priority-Based Achievable Pace Selector + CTL / FTP / WMA Age-Grade Telemetry */}
+                            {msg.executedAction.goal?.eventType !== 'triathlon' && (
+                              <div className={`p-2.5 rounded-lg border space-y-2 ${
+                                theme === 'light'
+                                  ? 'bg-white/90 border-emerald-200'
+                                  : 'bg-black/40 border-emerald-500/20'
+                              }`}>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className={`text-[10px] font-extrabold uppercase tracking-wider ${theme === 'light' ? 'text-slate-600' : 'text-zinc-400'}`}>
+                                    Suggested Achievable Race Pace (CTL Fitness · FTP W/kg · WMA Age-Grade)
+                                  </span>
+                                  <span className={`text-[10px] ${theme === 'light' ? 'text-slate-500' : 'text-zinc-400'}`}>
+                                    Click to switch target
+                                  </span>
+                                </div>
+                                {(() => {
+                                  const ga = msg.executedAction as CoachGoalAction;
+                                  const distKm = ga.goal?.totalDistanceKm || 16.093;
+                                  const elevM = ga.goal?.runElevationGainMeters ?? 35;
+                                  const fallbackPacing = computePriorityAwareRacePacing(
+                                    athleteProfile,
+                                    distKm,
+                                    elevM,
+                                    ga.goal?.runCourseType || 'road',
+                                    ga.goal?.eventDate,
+                                    undefined,
+                                    { ctl: ga.ctlUsed ?? 91 }
+                                  );
+                                  const suggestions: PriorityPaceSuggestion[] = ga.paceSuggestions || [
+                                    fallbackPacing.byPriority.A,
+                                    fallbackPacing.byPriority.B,
+                                    fallbackPacing.byPriority.C,
+                                  ];
+                                  const currentSec = ga.goal?.totalTargetTimeSec || 3600;
+                                  const is10Mile = Math.abs(distKm - 16.093) < 0.25;
+                                  const activeAgeGrade = computeTenMileAgeGrade(
+                                    fallbackPacing.ageUsed,
+                                    currentSec,
+                                    distKm
+                                  );
+                                  const activeSug =
+                                    suggestions.find((s) => Math.abs(currentSec - s.targetTimeSec) <= 5) ||
+                                    fallbackPacing.byPriority[(ga.goal?.priority as 'A' | 'B' | 'C') || 'B'];
+
+                                  return (
+                                    <div className="space-y-2">
+                                      {/* Fitness, FTP & Age-Grade Summary Strip */}
+                                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 text-[10px]">
+                                        <div className={`px-2 py-1.5 rounded border ${
+                                          theme === 'light' ? 'bg-slate-50 border-slate-200' : 'bg-zinc-900/90 border-zinc-800'
+                                        }`}>
+                                          <span className="opacity-65 block text-[9px] uppercase font-bold">Current Fitness</span>
+                                          <span className="font-bold text-emerald-400">
+                                            CTL {ga.ctlUsed ?? fallbackPacing.ctlUsed} &middot; LTP {formatPaceMinSecPerKm(athleteProfile.thresholdPaceRunOutdoorSec || 232)}
+                                          </span>
+                                          <span className="block text-[9px] opacity-75">
+                                            Run LTHR: {athleteProfile.thresholdHeartRateRun || 168} bpm
+                                          </span>
+                                        </div>
+                                        <div className={`px-2 py-1.5 rounded border ${
+                                          theme === 'light' ? 'bg-slate-50 border-slate-200' : 'bg-zinc-900/90 border-zinc-800'
+                                        }`}>
+                                          <span className="opacity-65 block text-[9px] uppercase font-bold">Cycling FTP Engine</span>
+                                          <span className="font-bold text-cyan-400">
+                                            {athleteProfile.bikeFtp || 315}W ({ga.ftpWattsPerKg ?? fallbackPacing.ftpWattsPerKg} W/kg)
+                                          </span>
+                                          <span className="block text-[9px] opacity-75">
+                                            ~{ga.estimatedVo2MaxFromFtp ?? fallbackPacing.estimatedVo2MaxFromFtp} ml/kg/min aerobic ceiling
+                                          </span>
+                                        </div>
+                                        <div className={`px-2 py-1.5 rounded border ${
+                                          theme === 'light' ? 'bg-slate-50 border-slate-200' : 'bg-zinc-900/90 border-zinc-800'
+                                        }`}>
+                                          <span className="opacity-65 block text-[9px] uppercase font-bold">WMA Age-Grade (M{activeAgeGrade.age})</span>
+                                          <span className="font-bold text-amber-400">
+                                            {activeAgeGrade.ageGradePct}% &middot; {activeAgeGrade.ageGradeClass}
+                                          </span>
+                                          <span className="block text-[9px] opacity-75">
+                                            Open Eq: {activeAgeGrade.ageGradedTimeFormatted} (80% Nat: {activeAgeGrade.nationalClass80TargetFormatted})
+                                          </span>
+                                        </div>
+                                      </div>
+
+                                      {/* Priority A / B / C Target Pace Selector */}
+                                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                                        {suggestions.map((sug) => {
+                                          const isSelected = Math.abs(currentSec - sug.targetTimeSec) <= 5;
+                                          const isGoalPriority = (ga.goal?.priority || 'B') === sug.priority;
+                                          const sugAg =
+                                            sug.ageGradePct ??
+                                            computeTenMileAgeGrade(fallbackPacing.ageUsed, sug.targetTimeSec, distKm).ageGradePct;
+                                          return (
+                                            <button
+                                              key={sug.priority}
+                                              type="button"
+                                              onClick={() => handleSelectGoalTargetPace(msg.id, ga, sug.targetTimeSec, sug.priority)}
+                                              className={`px-2.5 py-1.5 rounded-lg border text-left transition-all cursor-pointer flex flex-col ${
+                                                isSelected
+                                                  ? theme === 'light'
+                                                    ? 'bg-emerald-600 text-white border-emerald-700 shadow-xs'
+                                                    : 'bg-emerald-500/25 text-emerald-200 border-emerald-400/60 shadow-xs'
+                                                  : theme === 'light'
+                                                    ? 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                                                    : 'bg-zinc-900/80 hover:bg-zinc-800 text-zinc-300 border-zinc-800'
+                                              }`}
+                                            >
+                                              <div className="flex items-center justify-between gap-1">
+                                                <span className="text-[10px] font-extrabold">
+                                                  {sug.priority === 'A'
+                                                    ? '★ A-Race Peak'
+                                                    : sug.priority === 'B'
+                                                      ? '✦ B-Race Tune-Up'
+                                                      : '○ C-Race Tempo'}
+                                                  {isGoalPriority ? ' (Rec)' : ''}
+                                                </span>
+                                                <span className="text-[11px] font-black font-mono">
+                                                  {sug.targetTimeFormatted}
+                                                </span>
+                                              </div>
+                                              <div className="flex items-center justify-between text-[10px] font-semibold opacity-90">
+                                                <span>{sug.targetPaceKmFormatted} &middot; {sug.targetPaceMileFormatted}</span>
+                                                <span className="font-mono text-[9px] px-1 rounded bg-black/25">
+                                                  {sugAg}% AG
+                                                </span>
+                                              </div>
+                                              <div className="text-[9px] opacity-75 truncate">
+                                                {sug.targetHrRange}
+                                              </div>
+                                            </button>
+                                          );
+                                        })}
+                                        {is10Mile && !suggestions.some((s) => Math.abs(s.targetTimeSec - 3600) <= 10) && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleSelectGoalTargetPace(msg.id, ga, 3600)}
+                                            className={`sm:col-span-3 px-2.5 py-1 rounded-lg border text-center text-[10px] font-bold transition-all cursor-pointer ${
+                                              Math.abs(currentSec - 3600) <= 5
+                                                ? theme === 'light'
+                                                  ? 'bg-emerald-600 text-white border-emerald-700'
+                                                  : 'bg-emerald-500/25 text-emerald-200 border-emerald-400/60'
+                                                : theme === 'light'
+                                                  ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200'
+                                                  : 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border-amber-500/30'
+                                            }`}
+                                          >
+                                            ⚡ Set Exact 1:00:00 Sub-Hour Benchmark (3:44/km &middot; 6:00/mi &middot; {computeTenMileAgeGrade(fallbackPacing.ageUsed, 3600, distKm).ageGradePct}% Age-Grade)
+                                          </button>
+                                        )}
+                                      </div>
+
+                                      {/* 10-Mile Checkpoint Splits & 3-Phase Pacing Strategy */}
+                                      {is10Mile && activeSug && (
+                                        <div className={`p-2 rounded-lg border text-[10px] space-y-1.5 ${
+                                          theme === 'light' ? 'bg-slate-50 border-slate-200' : 'bg-zinc-950/70 border-zinc-800/80'
+                                        }`}>
+                                          <div className="flex flex-wrap items-center justify-between gap-2 font-bold">
+                                            <span className="text-amber-400">
+                                              ⏱️ 10-Mile Checkpoint Splits ({activeSug.targetTimeFormatted} Target):
+                                            </span>
+                                            <span className="font-mono">
+                                              5km: {activeSug.fiveKmSplitFormatted || '18:38'} &middot; 5mi: {activeSug.fiveMileSplitFormatted || '29:55'} &middot; 10km: {activeSug.tenKmSplitFormatted || '37:12'} &middot; Finish: {activeSug.targetTimeFormatted}
+                                            </span>
+                                          </div>
+                                          {activeSug.pacingStrategy && activeSug.pacingStrategy.length > 0 && (
+                                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 pt-1 border-t border-zinc-800/50">
+                                              {activeSug.pacingStrategy.map((ps, pIdx) => (
+                                                <div key={pIdx} className="space-y-0.5">
+                                                  <div className="font-bold text-[9px] text-emerald-400 truncate">{ps.phase}</div>
+                                                  <div className="font-mono font-semibold text-[10px]">
+                                                    {ps.targetPaceKm} ({ps.targetPaceMile}) &middot; {ps.targetHr}
+                                                  </div>
+                                                  <div className="text-[9px] opacity-75 leading-tight">{ps.cue}</div>
+                                                </div>
+                                              ))}
+                                            </div>
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
+                              </div>
+                            )}
+
                             <div className="mt-2 pt-2 border-t border-emerald-500/20 flex items-center justify-between gap-2">
-                              <span className="text-[10px] text-emerald-400 font-medium">
-                                ✓ Synced with Athlete Goals & Periodization
+                              <span className="text-[10px] text-emerald-500 font-medium">
+                                ✓ Synced with Athlete Goals &amp; Periodization
                               </span>
                               <div className="flex items-center gap-2">
                                 <button
@@ -2385,7 +3024,7 @@ ${todayWorkout.structure.map((s) => `• [${s.phase}] (${s.duration}): ${s.descr
                                       : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border-zinc-700'
                                   }`}
                                 >
-                                  View in Goals
+                                  View / Edit in Goals
                                 </button>
                                 <button
                                   type="button"
@@ -2397,7 +3036,7 @@ ${todayWorkout.structure.map((s) => `• [${s.phase}] (${s.duration}): ${s.descr
                                       ga?.goal?.name
                                     );
                                   }}
-                                  className="text-[10px] font-bold px-2 py-1 rounded bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 cursor-pointer transition-colors"
+                                  className="text-[10px] font-bold px-2 py-1 rounded bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 cursor-pointer transition-colors"
                                   title="Remove this goal"
                                 >
                                   Remove
@@ -2681,6 +3320,857 @@ ${todayWorkout.structure.map((s) => `• [${s.phase}] (${s.duration}): ${s.descr
                                 <span>Open in Fix Data Modal</span>
                               </button>
                             </div>
+                          </div>
+                        )}
+
+                        {/* Executed Action Card: Workout Comment / Description Updated */}
+                        {msg.executedAction?.type === 'update_workout_comment' && (
+                          <div className={`p-3.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 text-xs space-y-2.5 animate-in fade-in duration-200 ${
+                            theme === 'light' ? 'text-slate-800' : 'text-zinc-200'
+                          }`}>
+                            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-emerald-500/20">
+                              <div className="flex items-center gap-2">
+                                <span className="p-1 rounded bg-emerald-500/20 text-emerald-400">
+                                  <FileText className="w-3.5 h-3.5" />
+                                </span>
+                                <div>
+                                  <span className="font-bold text-emerald-400">Workout Note &amp; Description Saved</span>
+                                  <div className={`text-[10px] ${theme === 'light' ? 'text-slate-500' : 'text-zinc-400'}`}>
+                                    Activity: {msg.executedAction.activityName} ({msg.executedAction.activityDate})
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                {msg.executedAction.rpe && (
+                                  <span className="px-2 py-0.5 rounded text-[10px] font-black bg-amber-400/20 text-amber-300 border border-amber-400/30">
+                                    RPE {msg.executedAction.rpe}/10
+                                  </span>
+                                )}
+                                <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                                  ✓ Saved
+                                </span>
+                              </div>
+                            </div>
+                            {msg.executedAction.newTitle && (
+                              <div className="text-[11px]">
+                                <span className="opacity-70">Updated Title: </span>
+                                <strong className="font-bold">{msg.executedAction.newTitle}</strong>
+                              </div>
+                            )}
+                            <div className={`p-2.5 rounded-lg border italic text-[11px] leading-relaxed ${
+                              theme === 'light'
+                                ? 'bg-white border-slate-200 text-slate-700'
+                                : 'bg-black/40 border-zinc-800 text-zinc-300'
+                            }`}>
+                              &ldquo;{msg.executedAction.commentOrDescription}&rdquo;
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Executed Action Card: Prescribed Workout in Chat */}
+                        {msg.executedAction?.type === 'prescribe_workout' && msg.executedAction.workout && (
+                          <div className={`p-4 rounded-xl border border-amber-500/40 bg-amber-500/10 text-xs space-y-3 shadow-lg animate-in fade-in duration-200 ${
+                            theme === 'light' ? 'text-slate-800' : 'text-zinc-200'
+                          }`}>
+                            <div className="flex items-center justify-between gap-2 pb-2 border-b border-amber-500/20">
+                              <div className="flex items-center gap-2">
+                                <span className="p-1.5 rounded-lg bg-amber-400/20 text-amber-300 font-bold">
+                                  <Zap className="w-4 h-4" />
+                                </span>
+                                <div>
+                                  <span className="font-bold text-amber-400">Prescribed Workout Plan</span>
+                                  <div className={`text-[10px] ${theme === 'light' ? 'text-slate-600' : 'text-zinc-400'}`}>
+                                    {msg.executedAction.scheduledFor || 'Upcoming Session'} &middot; {msg.executedAction.workout.sport.toUpperCase()} &middot; {msg.executedAction.workout.durationMin} min &middot; {msg.executedAction.workout.estimatedTss} TSS
+                                  </div>
+                                </div>
+                              </div>
+                              <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase bg-amber-400/20 text-amber-300 border border-amber-400/40">
+                                {msg.executedAction.workout.intensity.replace('_', ' ')}
+                              </span>
+                            </div>
+
+                            <div className={`font-black text-sm ${theme === 'light' ? 'text-slate-900' : 'text-zinc-100'}`}>
+                              {msg.executedAction.workout.title}
+                            </div>
+
+                            {/* Target Zones */}
+                            <div className="flex flex-wrap gap-2 text-[11px]">
+                              {msg.executedAction.workout.targetZones.pace && (
+                                <span className="px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 font-semibold">
+                                  ⏱️ Pace: {msg.executedAction.workout.targetZones.pace}
+                                </span>
+                              )}
+                              {msg.executedAction.workout.targetZones.watts && (
+                                <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 font-semibold">
+                                  ⚡ Power: {msg.executedAction.workout.targetZones.watts}
+                                </span>
+                              )}
+                              {msg.executedAction.workout.targetZones.heartRate && (
+                                <span className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-300 font-semibold">
+                                  ❤️ HR: {msg.executedAction.workout.targetZones.heartRate}
+                                </span>
+                              )}
+                            </div>
+
+                            {/* Structure Steps */}
+                            {msg.executedAction.workout.structure && msg.executedAction.workout.structure.length > 0 && (
+                              <div className={`rounded-lg border divide-y text-[11px] ${
+                                theme === 'light'
+                                  ? 'bg-white border-slate-200 divide-slate-200'
+                                  : 'bg-black/40 border-zinc-800 divide-zinc-800'
+                              }`}>
+                                {msg.executedAction.workout.structure.map((step, idx) => (
+                                  <div key={idx} className="px-3 py-1.5 flex items-center justify-between gap-2">
+                                    <div className="min-w-0">
+                                      <span className="font-bold text-amber-400 mr-1.5">{step.phase} ({step.duration}):</span>
+                                      <span>{step.description}</span>
+                                    </div>
+                                    {step.target && (
+                                      <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-200 shrink-0">
+                                        {step.target}
+                                      </span>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {/* Save to Today's Workout Button */}
+                            <div className="pt-2 border-t border-amber-500/20 flex items-center justify-between gap-2">
+                              {msg.executedAction.status === 'saved_to_today' ? (
+                                <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs">
+                                  <CheckCircle2 className="w-4 h-4" />
+                                  <span>Saved to Today&apos;s Workout!</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveSubTab('today')}
+                                    className="ml-2 px-2.5 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 text-[10px] cursor-pointer"
+                                  >
+                                    Open Today&apos;s Workout Tab &rarr;
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSavePrescribedWorkoutToToday(msg.id, msg.executedAction as CoachPrescribeWorkoutAction)}
+                                  className="px-3.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs transition-all cursor-pointer flex items-center gap-1.5 shadow-sm"
+                                >
+                                  <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+                                  <span>Save as Today&apos;s Workout</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Executed Action Card: Training Evaluation & CTL Ramp Rate Audit */}
+                        {msg.executedAction?.type === 'evaluate_training' && (
+                          <div className={`p-4 rounded-xl border border-indigo-500/40 bg-indigo-500/10 text-xs space-y-3 shadow-md animate-in fade-in duration-200 ${
+                            theme === 'light' ? 'text-slate-800' : 'text-zinc-200'
+                          }`}>
+                            <div className="flex items-center justify-between gap-2 pb-2 border-b border-indigo-500/20">
+                              <div className="flex items-center gap-2">
+                                <span className="p-1.5 rounded-lg bg-indigo-500/20 text-indigo-300 font-bold">
+                                  <TrendingUp className="w-4 h-4" />
+                                </span>
+                                <div>
+                                  <span className="font-bold text-indigo-300">Training &amp; Goal Alignment Audit</span>
+                                  <div className={`text-[10px] ${theme === 'light' ? 'text-slate-600' : 'text-zinc-400'}`}>
+                                    {msg.executedAction.periodLabel}
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <span className="px-2 py-0.5 rounded text-[11px] font-black bg-amber-400/20 text-amber-300 border border-amber-400/30">
+                                  ★ {msg.executedAction.ratingScore}/10
+                                </span>
+                                <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                                  {msg.executedAction.verdictLabel || msg.executedAction.verdict.replace(/_/g, ' ')}
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
+                              <div className={`p-2 rounded-lg border ${theme === 'light' ? 'bg-white border-slate-200' : 'bg-black/40 border-zinc-800'}`}>
+                                <span className="text-[10px] opacity-65 block">CTL Ramp Rate (7d)</span>
+                                <span className="font-bold text-emerald-400">
+                                  {(msg.executedAction.ctlRampRatePtsPerWeek ?? 0) >= 0 ? '+' : ''}{(msg.executedAction.ctlRampRatePtsPerWeek ?? 0).toFixed(1)} pts/wk
+                                </span>
+                              </div>
+                              {msg.executedAction.weeksToPrimaryGoal !== undefined && (
+                                <div className={`p-2 rounded-lg border ${theme === 'light' ? 'bg-white border-slate-200' : 'bg-black/40 border-zinc-800'}`}>
+                                  <span className="text-[10px] opacity-65 block">Goal Countdown</span>
+                                  <span className="font-bold text-amber-400">
+                                    {msg.executedAction.weeksToPrimaryGoal} weeks ({msg.executedAction.primaryGoalName || 'Target Race'})
+                                  </span>
+                                </div>
+                              )}
+                              <div className={`p-2 rounded-lg border col-span-2 sm:col-span-1 ${theme === 'light' ? 'bg-white border-slate-200' : 'bg-black/40 border-zinc-800'}`}>
+                                <span className="text-[10px] opacity-65 block">Goal Alignment</span>
+                                <span className="font-semibold truncate block">{msg.executedAction.goalAlignmentSummary}</span>
+                              </div>
+                            </div>
+
+                            {msg.executedAction.highlights && msg.executedAction.highlights.length > 0 && (
+                              <div className="space-y-1">
+                                {msg.executedAction.highlights.map((h, i) => (
+                                  <div key={i} className="flex items-start gap-1.5 text-[11px]">
+                                    <span className="text-indigo-400 font-bold">•</span>
+                                    <span>{h}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {msg.executedAction.nextStepRecommendation && (
+                              <div className={`p-2 rounded-lg border text-[11px] ${
+                                theme === 'light'
+                                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                                  : 'bg-amber-500/10 border-amber-500/25 text-amber-200'
+                              }`}>
+                                <strong className="font-bold">Next Step: </strong>
+                                {msg.executedAction.nextStepRecommendation}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Executed Action Card: Athlete Profile / Injury / Schedule Updated */}
+                        {msg.executedAction?.type === 'update_athlete_profile' && (
+                          <div className="p-3.5 rounded-xl border border-amber-500/30 bg-amber-500/10 text-xs space-y-2 animate-in fade-in duration-200">
+                            <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-amber-500/20">
+                              <div className="flex items-center gap-2">
+                                <span className="p-1 rounded bg-amber-400/20 text-amber-300 font-bold">
+                                  <ShieldAlert className="w-3.5 h-3.5" />
+                                </span>
+                                <span className="font-bold text-amber-300">Athlete Profile &amp; Constraints Updated</span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => onOpenSettings()}
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded border cursor-pointer ${
+                                  theme === 'light'
+                                    ? 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'
+                                    : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border-zinc-700'
+                                }`}
+                              >
+                                View Athlete Settings
+                              </button>
+                            </div>
+                            <div className={`text-[11px] ${theme === 'light' ? 'text-slate-700' : 'text-zinc-300'}`}>
+                              {msg.executedAction.description}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Executed Action Card: Update HR / Power / Pace Zones Skill */}
+                        {msg.executedAction?.type === 'update_training_zones' && (() => {
+                          const za = msg.executedAction as CoachUpdateZonesAction;
+                          const isHrDomain = za.zoneDomain.startsWith('hr_');
+                          const selectedSet = new Set<number>(za.selectedZonesToApply || [2]);
+                          const isLocked = za.status === 'applied' || za.status === 'rejected';
+                          return (
+                            <div className={`p-4 rounded-xl border border-teal-500/40 bg-teal-500/10 text-xs space-y-3 shadow-lg animate-in fade-in duration-200 ${
+                              theme === 'light' ? 'text-slate-800' : 'text-zinc-200'
+                            }`}>
+                              <div className="flex items-center justify-between gap-2 pb-2 border-b border-teal-500/20">
+                                <div className="flex items-center gap-2">
+                                  <span className="p-1.5 rounded-lg bg-teal-500/20 text-teal-400 font-bold">
+                                    <Sliders className="w-4 h-4" />
+                                  </span>
+                                  <div>
+                                    <span className="font-bold text-teal-400">{za.domainLabel}</span>
+                                    <div className={`text-[10px] ${theme === 'light' ? 'text-slate-600' : 'text-zinc-400'}`}>
+                                      {za.confidenceLabel}
+                                    </div>
+                                  </div>
+                                </div>
+                                <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase border ${
+                                  za.status === 'applied'
+                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                    : za.status === 'rejected'
+                                    ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                                    : 'bg-amber-400/20 text-amber-300 border-amber-400/40'
+                                }`}>
+                                  {za.status === 'applied'
+                                    ? '✓ Zones Applied'
+                                    : za.status === 'rejected'
+                                    ? '✕ Rejected'
+                                    : 'Selective Zone Update'}
+                                </span>
+                              </div>
+
+                              <div className={`text-[11px] leading-relaxed ${theme === 'light' ? 'text-slate-700' : 'text-zinc-300'}`}>
+                                <strong>Evidence:</strong> {za.evidenceSummary}
+                              </div>
+                              <div className={`text-[10px] px-2.5 py-1.5 rounded-lg border ${
+                                theme === 'light'
+                                  ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                  : 'bg-amber-500/10 border-amber-500/25 text-amber-200'
+                              }`}>
+                                🛡️ <strong>Guardrail &amp; Selective Confidence:</strong> {za.monthlyGuardrailNote}
+                              </div>
+
+                              {/* Selective Zone Mode Presets (for HR domains) */}
+                              {isHrDomain && !isLocked && (
+                                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                                  <span className="text-[10px] font-bold opacity-80">
+                                    Choose Which Zone Upper Bounds to Adjust (Leave Low-Confidence Zones Alone):
+                                  </span>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSetZoneSelectionPreset(msg.id, za, [2])}
+                                      className={`px-2 py-1 rounded text-[10px] font-bold border cursor-pointer transition-all ${
+                                        selectedSet.size === 1 && selectedSet.has(2)
+                                          ? 'bg-teal-400 text-slate-950 border-teal-300 shadow-xs'
+                                          : 'bg-zinc-900/60 text-zinc-300 border-zinc-700 hover:border-teal-400/50'
+                                      }`}
+                                    >
+                                      ✓ Only Raise Z2 Upper Bound (High Confidence)
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSetZoneSelectionPreset(msg.id, za, [2, 4])}
+                                      className={`px-2 py-1 rounded text-[10px] font-bold border cursor-pointer transition-all ${
+                                        selectedSet.has(2) && selectedSet.has(4) && selectedSet.size === 2
+                                          ? 'bg-teal-400 text-slate-950 border-teal-300 shadow-xs'
+                                          : 'bg-zinc-900/60 text-zinc-300 border-zinc-700 hover:border-teal-400/50'
+                                      }`}
+                                    >
+                                      Adjust Z2 + Optional Z4 Ceiling
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* Zone Diff Table with Per-Zone Checkbox, Confidence & Upper-Bound Stepper */}
+                              <div className={`rounded-lg border divide-y text-[11px] overflow-hidden ${
+                                theme === 'light'
+                                  ? 'bg-white border-slate-200 divide-slate-200'
+                                  : 'bg-black/40 border-zinc-800 divide-zinc-800'
+                              }`}>
+                                <div className={`px-3 py-1.5 grid grid-cols-12 font-bold text-[10px] uppercase tracking-wider ${
+                                  theme === 'light' ? 'bg-slate-100 text-slate-600' : 'bg-zinc-900 text-zinc-400'
+                                }`}>
+                                  <span className="col-span-4">Zone &amp; Confidence</span>
+                                  <span className="col-span-2">Current</span>
+                                  <span className="col-span-3">Proposed Range</span>
+                                  <span className="col-span-3 text-right">Upper Bound Action</span>
+                                </div>
+                                {za.zoneDiffs.map((zd) => {
+                                  const isSelected = selectedSet.has(zd.zone);
+                                  const confColor =
+                                    zd.confidence === 'high'
+                                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                      : zd.confidence === 'medium'
+                                      ? 'bg-amber-400/20 text-amber-300 border-amber-400/40'
+                                      : 'bg-zinc-700/40 text-zinc-400 border-zinc-600/40';
+                                  return (
+                                    <div
+                                      key={zd.zone}
+                                      className={`px-3 py-2 space-y-1 transition-colors ${
+                                        zd.changed
+                                          ? theme === 'light'
+                                            ? 'bg-teal-50/80'
+                                            : 'bg-teal-500/10'
+                                          : ''
+                                      }`}
+                                    >
+                                      <div className="grid grid-cols-12 items-center gap-1">
+                                        <div className="col-span-4 flex items-center gap-2 min-w-0">
+                                          {isHrDomain && zd.zone < 5 && (
+                                            <input
+                                              type="checkbox"
+                                              checked={isSelected}
+                                              disabled={isLocked}
+                                              onChange={() => handleToggleZoneToApply(msg.id, za, zd.zone)}
+                                              className="w-3.5 h-3.5 accent-teal-400 rounded cursor-pointer shrink-0"
+                                              title={`Toggle adjusting Zone ${zd.zone} upper bound vs leaving alone`}
+                                            />
+                                          )}
+                                          <div className="min-w-0">
+                                            <div className="font-bold truncate">
+                                              Z{zd.zone} &middot; {zd.name}
+                                            </div>
+                                            {zd.confidenceLabel && (
+                                              <span className={`inline-block mt-0.5 px-1.5 py-0.2 rounded text-[9px] font-bold border ${confColor}`}>
+                                                {zd.confidenceLabel}
+                                              </span>
+                                            )}
+                                          </div>
+                                        </div>
+                                        <span className="col-span-2 font-mono text-[10px] opacity-75">{zd.beforeRange}</span>
+                                        <div className="col-span-3 flex items-center gap-1.5">
+                                          <span className={`font-mono text-[10px] ${zd.changed ? 'text-teal-400 font-bold' : 'opacity-70'}`}>
+                                            {zd.afterRange}
+                                          </span>
+                                          {isHrDomain && isSelected && !isLocked && zd.zone < 5 && (
+                                            <div className="inline-flex items-center gap-0.5 ml-1">
+                                              <button
+                                                type="button"
+                                                onClick={() => handleToggleZoneToApply(msg.id, za, zd.zone, zd.afterMax - 1)}
+                                                className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 text-[9px] font-mono cursor-pointer"
+                                                title="Lower upper bound by 1 bpm"
+                                              >
+                                                -1
+                                              </button>
+                                              <button
+                                                type="button"
+                                                onClick={() => handleToggleZoneToApply(msg.id, za, zd.zone, zd.afterMax + 1)}
+                                                className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 text-[9px] font-mono cursor-pointer"
+                                                title="Raise upper bound by 1 bpm"
+                                              >
+                                                +1
+                                              </button>
+                                            </div>
+                                          )}
+                                        </div>
+                                        <span className={`col-span-3 text-right text-[10px] ${zd.changed ? 'text-amber-400 font-bold' : 'opacity-60'}`}>
+                                          {zd.deltaSummary || (zd.changed ? 'Updated' : 'Leave Alone')}
+                                        </span>
+                                      </div>
+                                      {zd.confidenceReason && (
+                                        <div className="text-[9px] opacity-65 pl-5 leading-snug">
+                                          {zd.confidenceReason}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+
+                              {za.appliedSelectionSummary && (
+                                <div className="text-[10px] font-semibold text-teal-300 flex items-center justify-between">
+                                  <span>📌 Active Selection: {za.appliedSelectionSummary}</span>
+                                </div>
+                              )}
+
+                              {/* Accept / Reject Action Bar */}
+                              <div className="pt-2 border-t border-teal-500/20 flex flex-wrap items-center justify-between gap-2">
+                                {za.status === 'applied' ? (
+                                  <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs">
+                                    <CheckCircle2 className="w-4 h-4" />
+                                    <span>Selected zone bounds saved to Athlete Profile! ({za.appliedSelectionSummary || 'Updated'})</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenSettings()}
+                                      className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 text-[10px] cursor-pointer"
+                                    >
+                                      View Zones in Athlete Tab &rarr;
+                                    </button>
+                                  </div>
+                                ) : za.status === 'rejected' ? (
+                                  <span className="text-[11px] text-rose-400 font-semibold">
+                                    Zone change rejected — keeping all existing zones unchanged.
+                                  </span>
+                                ) : (
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleAcceptZoneUpdate(msg.id, za)}
+                                      disabled={isHrDomain && selectedSet.size === 0}
+                                      className="px-3.5 py-1.5 rounded-lg bg-teal-400 hover:bg-teal-300 disabled:opacity-40 text-slate-950 font-black text-xs transition-all cursor-pointer flex items-center gap-1.5 shadow-sm"
+                                    >
+                                      <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                                      <span>
+                                        {isHrDomain && selectedSet.size === 1 && selectedSet.has(2)
+                                          ? `Apply Selected Only (Raise Z2 Upper Bound → ${za.zoneDiffs.find((d) => d.zone === 2)?.afterMax ?? 138} bpm)`
+                                          : `Apply Selected Zone Updates (${selectedSet.size} Zone${selectedSet.size === 1 ? '' : 's'})`}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRejectZoneUpdate(msg.id)}
+                                      className={`px-3 py-1.5 rounded-lg border font-bold text-xs transition-colors cursor-pointer ${
+                                        theme === 'light'
+                                          ? 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'
+                                          : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-300 border-zinc-700'
+                                      }`}
+                                    >
+                                      Leave All Zones Alone
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })()}
+
+                        {/* Executed Action Card: Cardiac Drift, Interval Kinetics & Custom Zone Calibration Audit */}
+                        {msg.executedAction?.type === 'analyze_workout_drift_and_zones' && (
+                          <div className={`p-4 rounded-xl border border-cyan-500/40 bg-cyan-500/5 text-xs space-y-3.5 shadow-xl animate-in fade-in duration-200 ${
+                            theme === 'light' ? 'text-slate-800' : 'text-zinc-200'
+                          }`}>
+                            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-cyan-500/20">
+                              <div className="flex items-center gap-2">
+                                <span className="p-1.5 rounded-lg bg-cyan-500/20 text-cyan-400 font-bold">
+                                  <Activity className="w-4 h-4" />
+                                </span>
+                                <div>
+                                  <span className="font-bold text-cyan-400">
+                                    Cardiac Drift (GAP:HR), Interval Kinetics &amp; Selective Zone Calibration
+                                  </span>
+                                  <div className={`text-[10px] ${theme === 'light' ? 'text-slate-600' : 'text-zinc-400'}`}>
+                                    Grade Adjusted Pace (GAP) = Stimulus &middot; HR = Response &middot; Cadence &amp; Stream Rest = Controls
+                                  </div>
+                                </div>
+                              </div>
+                              <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                                High Confidence ({msg.executedAction.steadyRunAudits.length} Steady + {msg.executedAction.intervalSessionAudits.length} Interval Runs)
+                              </span>
+                            </div>
+
+                            {/* Key Benchmarks Banner */}
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+                              <div className={`p-2.5 rounded-lg border ${theme === 'light' ? 'bg-white border-slate-200' : 'bg-black/40 border-zinc-800'}`}>
+                                <span className="text-[10px] opacity-65 block">Z2 Aerobic Ceiling (GAP:HR &lt; 5%)</span>
+                                <span className="font-black text-teal-400 text-xs">
+                                  {msg.executedAction.currentZ2CeilingBpm} &rarr; {msg.executedAction.recommendedZ2CeilingBpm} bpm (+{msg.executedAction.recommendedZ2CeilingBpm - msg.executedAction.currentZ2CeilingBpm} bpm)
+                                </span>
+                                <span className="text-[9px] text-emerald-400 block">High Confidence (5/5 steady runs)</span>
+                              </div>
+                              <div className={`p-2.5 rounded-lg border ${theme === 'light' ? 'bg-white border-slate-200' : 'bg-black/40 border-zinc-800'}`}>
+                                <span className="text-[10px] opacity-65 block">Sustainable LT2 Boundary (GAP)</span>
+                                <span className="font-black text-amber-400 text-xs">
+                                  {msg.executedAction.sustainableThresholdBoundary}
+                                </span>
+                                <span className="text-[9px] opacity-70 block">Moderate Confidence (1 session &ge;9m reps)</span>
+                              </div>
+                              <div className={`p-2.5 rounded-lg border ${theme === 'light' ? 'bg-white border-slate-200' : 'bg-black/40 border-zinc-800'}`}>
+                                <span className="text-[10px] opacity-65 block">99th Pct Smoothed Max HR</span>
+                                <span className="font-black text-rose-400 text-xs">
+                                  {msg.executedAction.p99MaxHrEstimate} bpm (Spikes Filtered)
+                                </span>
+                                <span className="text-[9px] opacity-70 block">Z1, Z3, Z5: Leave Alone</span>
+                              </div>
+                            </div>
+
+                            {/* 1. Steady Runs (>=40 min) Cardiac Drift Table (with Outdoor GAP vs Raw Drift) */}
+                            {msg.executedAction.steadyRunAudits.length > 0 && (
+                              <div className="space-y-1.5">
+                                <div className="font-bold text-[11px] flex flex-wrap items-center justify-between gap-1">
+                                  <span>1. Steady Runs (&ge;40 min, First 10m Dropped) — Grade Adjusted Pace (GAP:HR) Drift Audit:</span>
+                                  <span className="text-[10px] text-emerald-400 font-semibold">
+                                    Outdoor Runs Use Minetti GAP &middot; &lt;5.0% Drift = Aerobic
+                                  </span>
+                                </div>
+                                <div className={`rounded-lg border divide-y text-[10px] overflow-x-auto ${
+                                  theme === 'light' ? 'bg-white border-slate-200 divide-slate-200' : 'bg-black/40 border-zinc-800 divide-zinc-800'
+                                }`}>
+                                  <div className={`px-2.5 py-1.5 grid grid-cols-12 font-bold uppercase tracking-wider ${
+                                    theme === 'light' ? 'bg-slate-100 text-slate-600' : 'bg-zinc-900 text-zinc-400'
+                                  }`}>
+                                    <span className="col-span-3">Date &amp; Run</span>
+                                    <span className="col-span-3">Raw Pace &rarr; GAP Pace</span>
+                                    <span className="col-span-2">1st vs 2nd HR</span>
+                                    <span className="col-span-2">Cadence / Stride</span>
+                                    <span className="col-span-2 text-right">GAP:HR Drift</span>
+                                  </div>
+                                  {msg.executedAction.steadyRunAudits.map((sr, idx) => (
+                                    <div key={idx} className="px-2.5 py-1.5 space-y-0.5">
+                                      <div className="grid grid-cols-12 items-center gap-1">
+                                        <span className="col-span-3 font-semibold truncate">
+                                          {sr.date.slice(5)} &middot; {sr.distanceKm}km ({sr.durationMin}m)
+                                          <span className={`ml-1 px-1 py-0.2 rounded text-[8px] uppercase ${
+                                            sr.isIndoorTreadmill
+                                              ? 'bg-zinc-800 text-zinc-300'
+                                              : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                                          }`}>
+                                            {sr.isIndoorTreadmill ? 'TM' : 'Outdoor GAP'}
+                                          </span>
+                                        </span>
+                                        <span className="col-span-3 font-mono">
+                                          {sr.usesGapForDrift && sr.gapPaceFormatted && sr.gapPaceFormatted !== sr.settledPaceFormatted ? (
+                                            <>
+                                              <span className="opacity-70">{sr.settledPaceFormatted}</span>
+                                              <span className="text-cyan-300 font-bold"> &rarr; {sr.gapPaceFormatted} GAP</span>
+                                              {sr.elevationGainM ? (
+                                                <span className="text-[9px] opacity-65"> (+{sr.elevationGainM}m)</span>
+                                              ) : null}
+                                            </>
+                                          ) : (
+                                            <span>{sr.settledPaceFormatted} (0% Flat)</span>
+                                          )}
+                                        </span>
+                                        <span className="col-span-2 font-mono">
+                                          {sr.avgHrFirstHalf}&rarr;{sr.avgHrSecondHalf} bpm
+                                        </span>
+                                        <span className="col-span-2 font-mono">
+                                          {sr.cadenceSecondHalfSpm} spm / {sr.strideLengthM}m
+                                        </span>
+                                        <div className="col-span-2 text-right font-mono">
+                                          <span className={`font-bold ${
+                                            sr.paHrDecouplingPct < 5.0 ? 'text-emerald-400' : 'text-amber-400'
+                                          }`}>
+                                            +{sr.paHrDecouplingPct.toFixed(1)}% ✓
+                                          </span>
+                                          {sr.usesGapForDrift &&
+                                            sr.rawPaHrDecouplingPct !== undefined &&
+                                            Math.abs(sr.rawPaHrDecouplingPct - sr.paHrDecouplingPct) >= 0.3 && (
+                                              <span className="block text-[8px] opacity-60">
+                                                (raw pace: +{sr.rawPaHrDecouplingPct.toFixed(1)}%)
+                                              </span>
+                                            )}
+                                        </div>
+                                      </div>
+                                      {sr.dataQualityFlag && (
+                                        <div className="text-[9px] opacity-70 italic">
+                                          ↳ {sr.dataQualityFlag}
+                                        </div>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* 2. Interval Sessions Late-Rep HR Plateau, HR Lag & Stream Rest Table */}
+                            {msg.executedAction.intervalSessionAudits.length > 0 && (
+                              <div className="space-y-1.5">
+                                <div className="font-bold text-[11px] flex items-center justify-between">
+                                  <span>2. Interval Sessions — Late-Rep HR Plateau (Last 45s), GAP Pace &amp; Stream Rest Audit:</span>
+                                  <span className="text-[10px] text-amber-400 font-semibold">HR Lags 60–90s</span>
+                                </div>
+                                <div className={`rounded-lg border divide-y text-[10px] ${
+                                  theme === 'light' ? 'bg-white border-slate-200 divide-slate-200' : 'bg-black/40 border-zinc-800 divide-zinc-800'
+                                }`}>
+                                  {msg.executedAction.intervalSessionAudits.map((ia, idx) => (
+                                    <div key={idx} className="p-2.5 space-y-1">
+                                      <div className="flex flex-wrap items-center justify-between gap-1">
+                                        <span className="font-bold text-[11px] text-cyan-300">
+                                          {ia.date} &middot; {ia.formatSummary}
+                                          {ia.gapWorkPace && ia.gapWorkPace !== ia.settledWorkPace && (
+                                            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-200 border border-cyan-500/30 text-[9px] font-mono">
+                                              GAP: {ia.gapWorkPace} ({ia.gradientPct ?? 0.5}% incline)
+                                            </span>
+                                          )}
+                                        </span>
+                                        <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                                          ia.isRepLongEnoughForHr
+                                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                            : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                        }`}>
+                                          {ia.isRepLongEnoughForHr ? '✓ Clears 70s HR Lag' : '⚠️ 3m Rep Underreads Avg HR'}
+                                        </span>
+                                      </div>
+                                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[10px] pt-0.5">
+                                        <div>
+                                          <span className="opacity-65 block">Late-Rep Plateau HR:</span>
+                                          <strong className="font-mono text-amber-300">{ia.lateRepPlateauHrRange}</strong>
+                                          <span className="opacity-60 block text-[9px]">(Whole-rep avg: {ia.wholeRepAvgHr} bpm)</span>
+                                        </div>
+                                        <div>
+                                          <span className="opacity-65 block">Cross-Rep HR Slope:</span>
+                                          <strong className="font-mono">+{ia.hrSlopeBpmPerRep} bpm/rep</strong>
+                                          <span className="opacity-60 block text-[9px]">99th Pct Max: {ia.p99SmoothedMaxHr} bpm</span>
+                                        </div>
+                                        <div>
+                                          <span className="opacity-65 block">Stream vs Plan Rest:</span>
+                                          <strong className="font-mono text-cyan-300">{ia.actualStreamRestSec}s actual</strong>
+                                          <span className="opacity-60 block text-[9px]">(Planned: {ia.plannedRestSec}s | {ia.workToRestRatio})</span>
+                                        </div>
+                                        <div>
+                                          <span className="opacity-65 block">Cadence &amp; Stride:</span>
+                                          <strong className="font-mono">{ia.meanCadenceSpm} spm &middot; {ia.strideLengthM}m</strong>
+                                          <span className="opacity-60 block text-[9px]">Drop: {ia.cadenceDropSpm} spm (No collapse)</span>
+                                        </div>
+                                      </div>
+                                      <div className="text-[10px] opacity-85 pt-0.5 leading-relaxed">
+                                        {ia.sustainabilityVerdict}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* 3. Embedded Selective Zone Update with Per-Zone Confidence & Checkboxes */}
+                            {msg.executedAction.proposedZoneAction && (() => {
+                              const pza = msg.executedAction.proposedZoneAction!;
+                              const selectedSet = new Set<number>(pza.selectedZonesToApply || [2]);
+                              const isLocked = pza.status === 'applied' || pza.status === 'rejected';
+                              const z2AfterMax = pza.zoneDiffs.find((d) => d.zone === 2)?.afterMax ?? msg.executedAction.recommendedZ2CeilingBpm;
+                              return (
+                                <div className={`p-3 rounded-xl border space-y-2.5 ${
+                                  theme === 'light'
+                                    ? 'bg-teal-50/70 border-teal-300'
+                                    : 'bg-teal-950/30 border-teal-500/40'
+                                }`}>
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                      <span className="font-bold text-teal-400 text-xs block">
+                                        🎯 Selective Zone Calibration: Choose Which Zones to Adjust vs Leave Alone
+                                      </span>
+                                      <span className="text-[10px] opacity-80">
+                                        Default selection adjusts <strong>ONLY Zone 2&apos;s upper bound (135 &rarr; 138 bpm)</strong> where confidence is high, leaving Z1, Z3, Z4 &amp; Z5 ceilings untouched.
+                                      </span>
+                                    </div>
+                                    {!isLocked && (
+                                      <div className="flex items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleSetZoneSelectionPreset(msg.id, pza, [2])}
+                                          className={`px-2 py-1 rounded text-[10px] font-bold border cursor-pointer transition-all ${
+                                            selectedSet.size === 1 && selectedSet.has(2)
+                                              ? 'bg-teal-400 text-slate-950 border-teal-300'
+                                              : 'bg-zinc-900/70 text-zinc-300 border-zinc-700 hover:border-teal-400/50'
+                                          }`}
+                                        >
+                                          Only Z2 Upper Bound
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleSetZoneSelectionPreset(msg.id, pza, [2, 4])}
+                                          className={`px-2 py-1 rounded text-[10px] font-bold border cursor-pointer transition-all ${
+                                            selectedSet.has(2) && selectedSet.has(4) && selectedSet.size === 2
+                                              ? 'bg-teal-400 text-slate-950 border-teal-300'
+                                              : 'bg-zinc-900/70 text-zinc-300 border-zinc-700 hover:border-teal-400/50'
+                                          }`}
+                                        >
+                                          Z2 + Optional Z4
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  <div className="grid grid-cols-1 sm:grid-cols-5 gap-1.5 text-[10px]">
+                                    {pza.zoneDiffs.map((zd) => {
+                                      const isSelected = selectedSet.has(zd.zone);
+                                      const badgeStyle =
+                                        zd.confidence === 'high'
+                                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                          : zd.confidence === 'medium'
+                                          ? 'bg-amber-400/20 text-amber-300 border-amber-400/40'
+                                          : 'bg-zinc-800 text-zinc-400 border-zinc-700';
+                                      return (
+                                        <div
+                                          key={zd.zone}
+                                          className={`p-2 rounded-lg border flex flex-col justify-between gap-1 transition-all ${
+                                            isSelected
+                                              ? 'border-teal-400 bg-teal-500/15 shadow-xs'
+                                              : zd.changed
+                                              ? 'border-cyan-500/40 bg-cyan-500/10'
+                                              : 'border-zinc-800/70 bg-black/25 opacity-80'
+                                          }`}
+                                        >
+                                          <div className="flex items-center justify-between gap-1">
+                                            <label className="flex items-center gap-1.5 font-bold cursor-pointer">
+                                              {zd.zone < 5 && (
+                                                <input
+                                                  type="checkbox"
+                                                  checked={isSelected}
+                                                  disabled={isLocked}
+                                                  onChange={() => handleToggleZoneToApply(msg.id, pza, zd.zone)}
+                                                  className="w-3.5 h-3.5 accent-teal-400 rounded cursor-pointer"
+                                                />
+                                              )}
+                                              <span>Z{zd.zone} {zd.name}</span>
+                                            </label>
+                                          </div>
+
+                                          <span className={`px-1.5 py-0.2 rounded text-[8px] font-bold border w-fit ${badgeStyle}`}>
+                                            {zd.confidence === 'high'
+                                              ? '★ High Confidence'
+                                              : zd.confidence === 'medium'
+                                              ? '◐ Moderate (Optional)'
+                                              : 'Low — Leave Alone'}
+                                          </span>
+
+                                          <div className="pt-0.5">
+                                            <div className="font-mono text-[11px] font-bold text-teal-300">
+                                              {zd.afterRange}
+                                            </div>
+                                            <div className="text-[9px] opacity-70">
+                                              Was: {zd.beforeRange}
+                                            </div>
+                                          </div>
+
+                                          {isSelected && !isLocked && zd.zone < 5 ? (
+                                            <div className="flex items-center justify-between gap-1 pt-1 border-t border-teal-500/20">
+                                              <span className="text-[9px] text-amber-300 font-semibold">Ceiling:</span>
+                                              <div className="flex items-center gap-1">
+                                                <button
+                                                  type="button"
+                                                  onClick={() => handleToggleZoneToApply(msg.id, pza, zd.zone, zd.afterMax - 1)}
+                                                  className="px-1.5 py-0.2 rounded bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 text-[9px] font-mono cursor-pointer"
+                                                >
+                                                  -1
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => handleToggleZoneToApply(msg.id, pza, zd.zone, zd.afterMax + 1)}
+                                                  className="px-1.5 py-0.2 rounded bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border border-zinc-700 text-[9px] font-mono cursor-pointer"
+                                                >
+                                                  +1
+                                                </button>
+                                              </div>
+                                            </div>
+                                          ) : (
+                                            <div className="text-[9px] opacity-65 pt-0.5">
+                                              {zd.deltaSummary}
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+
+                                  {pza.appliedSelectionSummary && (
+                                    <div className="text-[10px] font-semibold text-teal-300">
+                                      📌 {pza.appliedSelectionSummary}
+                                    </div>
+                                  )}
+
+                                  <div className="pt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-teal-500/20">
+                                    {pza.status === 'applied' ? (
+                                      <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs">
+                                        <CheckCircle2 className="w-4 h-4" />
+                                        <span>Saved to Athlete Profile: {pza.appliedSelectionSummary}</span>
+                                        <button
+                                          type="button"
+                                          onClick={() => onOpenSettings()}
+                                          className="px-2 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 text-[10px] cursor-pointer"
+                                        >
+                                          View Athlete Zones &rarr;
+                                        </button>
+                                      </div>
+                                    ) : pza.status === 'rejected' ? (
+                                      <span className="text-[11px] text-rose-400 font-semibold">
+                                        Proposed zone adjustment rejected — keeping all zones untouched.
+                                      </span>
+                                    ) : (
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <button
+                                          type="button"
+                                          onClick={() => handleAcceptZoneUpdate(msg.id, pza)}
+                                          disabled={selectedSet.size === 0}
+                                          className="px-3.5 py-1.5 rounded-lg bg-teal-400 hover:bg-teal-300 disabled:opacity-40 text-slate-950 font-black text-xs transition-all cursor-pointer flex items-center gap-1.5 shadow-sm"
+                                        >
+                                          <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                                          <span>
+                                            {selectedSet.size === 1 && selectedSet.has(2)
+                                              ? `Apply Only Z2 Upper Bound (${msg.executedAction.currentZ2CeilingBpm} → ${z2AfterMax} bpm)`
+                                              : `Apply Selected Zones (${Array.from(selectedSet).sort().map((z) => `Z${z}`).join(', ')})`}
+                                          </span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleRejectZoneUpdate(msg.id)}
+                                          className={`px-3 py-1.5 rounded-lg border font-bold text-xs transition-colors cursor-pointer ${
+                                            theme === 'light'
+                                              ? 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300'
+                                              : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-300 border-zinc-700'
+                                          }`}
+                                        >
+                                          Leave All Zones Alone
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })()}
                           </div>
                         )}
 

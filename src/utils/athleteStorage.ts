@@ -22,28 +22,27 @@ export function loadAthleteProfile(): AthleteProfile {
       ...DEFAULT_ATHLETE_PROFILE,
       ...parsed,
     };
-    // Migrate legacy defaults if they matched the previous hardcoded values
-    if (profile.bikeFtp === 250 || profile.bikeFtp === 310 || !profile.bikeFtp) {
-      profile.bikeFtp = 315;
+    if (!profile.bikeFtp) {
+      profile.bikeFtp = DEFAULT_ATHLETE_PROFILE.bikeFtp;
     }
-    if (profile.restingHeartRate === 52 || profile.restingHeartRate === 60 || !profile.restingHeartRate) {
-      profile.restingHeartRate = 41;
+    if (!profile.restingHeartRate) {
+      profile.restingHeartRate = DEFAULT_ATHLETE_PROFILE.restingHeartRate;
     }
-    if (profile.heightCm === 178 || profile.heightCm === 180 || !profile.heightCm) {
-      profile.heightCm = 188;
+    if (!profile.heightCm) {
+      profile.heightCm = DEFAULT_ATHLETE_PROFILE.heightCm;
     }
-    if (profile.weightKg === 75 || profile.weightKg === 70 || !profile.weightKg) {
-      profile.weightKg = 77;
+    if (!profile.weightKg) {
+      profile.weightKg = DEFAULT_ATHLETE_PROFILE.weightKg;
     }
-    if (profile.birthDate === '1990-01-01' || !profile.birthDate) {
-      profile.birthDate = '1985-10-30';
-      profile.age = 41;
+    if (!profile.birthDate) {
+      profile.birthDate = DEFAULT_ATHLETE_PROFILE.birthDate;
+      profile.age = DEFAULT_ATHLETE_PROFILE.age;
     }
     if (!profile.swimTssMode) {
       profile.swimTssMode = 'sTSS';
     }
-    if (profile.thresholdPaceRunOutdoorSec === 228 || profile.thresholdPaceRunOutdoorSec === 270 || !profile.thresholdPaceRunOutdoorSec) {
-      profile.thresholdPaceRunOutdoorSec = 232; // 3:52/km
+    if (!profile.thresholdPaceRunOutdoorSec) {
+      profile.thresholdPaceRunOutdoorSec = DEFAULT_ATHLETE_PROFILE.thresholdPaceRunOutdoorSec;
     }
     if (!profile.injuries) {
       profile.injuries = DEFAULT_ATHLETE_PROFILE.injuries;
@@ -51,16 +50,20 @@ export function loadAthleteProfile(): AthleteProfile {
     if (!profile.weeklyAvailability) {
       profile.weeklyAvailability = DEFAULT_ATHLETE_PROFILE.weeklyAvailability;
     }
-    if (profile.thresholdPaceRunTreadmillSec === 285 || !profile.thresholdPaceRunTreadmillSec) {
-      profile.thresholdPaceRunTreadmillSec = 228; // 3:48/km
+    if (!profile.thresholdPaceRunTreadmillSec) {
+      profile.thresholdPaceRunTreadmillSec = DEFAULT_ATHLETE_PROFILE.thresholdPaceRunTreadmillSec;
     }
-    if (profile.swim100mTimeSec === 95 || !profile.swim100mTimeSec) {
-      profile.swim100mTimeSec = 84; // 1:24
+    if (!profile.swim100mTimeSec) {
+      profile.swim100mTimeSec = DEFAULT_ATHLETE_PROFILE.swim100mTimeSec;
     }
-    if (profile.swim400mTimeSec === 415 || !profile.swim400mTimeSec) {
-      profile.swim400mTimeSec = 355; // 5:55
-      profile.swimPoolPace100mSec = 90;
-      profile.swimOpenWaterPace100mSec = 98;
+    if (!profile.swim400mTimeSec) {
+      profile.swim400mTimeSec = DEFAULT_ATHLETE_PROFILE.swim400mTimeSec;
+    }
+    if (!profile.swimPoolPace100mSec) {
+      profile.swimPoolPace100mSec = DEFAULT_ATHLETE_PROFILE.swimPoolPace100mSec;
+    }
+    if (!profile.swimOpenWaterPace100mSec) {
+      profile.swimOpenWaterPace100mSec = DEFAULT_ATHLETE_PROFILE.swimOpenWaterPace100mSec;
     }
     if (!profile.periodization) {
       profile.periodization = '4weeks';
@@ -76,6 +79,9 @@ export function saveAthleteProfile(profile: AthleteProfile): void {
   if (typeof window === 'undefined') return;
   try {
     localStorage.setItem(ATHLETE_PROFILE_STORAGE_KEY, JSON.stringify(profile));
+    window.dispatchEvent(
+      new CustomEvent('fittrack_local_storage_updated', { detail: { domains: ['profile'] } })
+    );
   } catch (err) {
     console.error('[Athlete Storage] Failed to save profile:', err);
   }
@@ -85,6 +91,9 @@ export function resetAthleteProfile(): AthleteProfile {
   if (typeof window !== 'undefined') {
     try {
       localStorage.removeItem(ATHLETE_PROFILE_STORAGE_KEY);
+      window.dispatchEvent(
+        new CustomEvent('fittrack_local_storage_updated', { detail: { domains: ['profile'] } })
+      );
     } catch {}
   }
   return DEFAULT_ATHLETE_PROFILE;

@@ -28,6 +28,8 @@ import {
   TrendingUp,
   RotateCcw,
   SlidersHorizontal,
+  Download,
+  Upload,
 } from 'lucide-react';
 import { StravaIcon } from './StravaIcon';
 import type {
@@ -43,13 +45,21 @@ import {
   calculateActivityTSS,
   calculateNormalizedPower,
   getLongestLapDistanceM,
+  hasActualActivityCalibration,
+  getActivityEfBadgeLabel,
 } from '../utils/stravaActivities';
 import { applyRenameRulesToName } from '../utils/activityRenameRules';
 import type { AthleteProfile } from '../types/athlete';
+import type { DailyRecoveryLog } from '../types/recovery';
 import { StravaActivityModal } from './StravaActivityModal';
 import { MuteBadgeIcon } from './MuteBadgeIcon';
 import { PWAInstallButton } from './PWAInstallButton';
-import { batchBackupActivitiesToGoogleSheet } from '../utils/googleSheets';
+import {
+  batchBackupActivitiesToGoogleSheet,
+  restoreWorkoutsFromGoogleSheet,
+  restoreWorkoutsFromCsvText,
+} from '../utils/googleSheets';
+import { ensureGoogleAccessToken, getGoogleAccessToken, initGoogleAuth } from '../utils/googleAuth';
 import { isDemoModeActive } from '../utils/demoData';
 
 export type ActivitySortMetric =
@@ -225,6 +235,11 @@ interface StravaActivitiesTabProps {
   onOpenAthleteProfile?: () => void;
   onDeleteActivity?: (activityId: string | number) => void;
   onRenameActivity?: (activityId: string | number, newName: string) => void;
+  onActivitiesRestored?: (
+    activities: StravaActivity[],
+    detailsMap: Record<string, StravaActivityDetailsRecord>,
+    healthLogs?: DailyRecoveryLog[]
+  ) => void;
 }
 
 function formatDuration(seconds: number): string {
@@ -258,9 +273,9 @@ function getCategoryIcon(category: ActivityCategory, className = 'w-5 h-5', isLi
     case 'Swim':
       return <Waves className={`${className} ${isLight ? 'text-sky-600' : 'text-sky-400'}`} />;
     case 'Bike':
-      return <Bike className={`${className} ${isLight ? 'text-amber-600' : 'text-orange-400'}`} />;
+      return <Bike className={`${className} ${isLight ? 'text-orange-500' : 'text-orange-400'}`} />;
     case 'Run':
-      return <Footprints className={`${className} ${isLight ? 'text-amber-700' : 'text-amber-400'}`} />;
+      return <Footprints className={`${className} ${isLight ? 'text-rose-600' : 'text-rose-400'}`} />;
     case 'Gym':
       return <Dumbbell className={`${className} ${isLight ? 'text-emerald-600' : 'text-emerald-400'}`} />;
     default:
@@ -291,10 +306,70 @@ export const StravaActivitiesTab: React.FC<StravaActivitiesTabProps> = ({
   onOpenAthleteProfile,
   onDeleteActivity,
   onRenameActivity,
+  onActivitiesRestored,
 }) => {
   const isLight = theme === 'light';
   const [selectedCategory, setSelectedCategory] = useState<ActivityFilterCategory>('All');
   const [activeModalActivity, setActiveModalActivity] = useState<StravaActivity | null>(null);
+  const [isRestoringBackup, setIsRestoringBackup] = useState(false);
+  const [restoreStatusText, setRestoreStatusText] = useState<string | null>(null);
+  const [restoreErrorText, setRestoreErrorText] = useState<string | null>(null);
+  const emptyStateCsvRef = useRef<HTMLInputElement>(null);
+
+  const handleEmptyStateRestoreSheets = async () => {
+    setRestoreErrorText(null);
+    let token = getGoogleAccessToken();
+    if (!token) {
+      try {
+        await initGoogleAuth();
+        token = await ensureGoogleAccessToken({ allowPopup: true });
+      } catch (err: any) {
+        setRestoreErrorText(err.message || 'Could not connect Google account');
+        return;
+      }
+    }
+    if (!token) return;
+    setIsRestoringBackup(true);
+    setRestoreStatusText('Connecting to Google Sheets...');
+    try {
+      const res = await restoreWorkoutsFromGoogleSheet({
+        onProgress: (msg) => setRestoreStatusText(msg),
+      });
+      if (res.success) {
+        onActivitiesRestored?.(res.activities, res.detailsMap, res.healthLogs);
+      } else {
+        setRestoreErrorText(res.error || 'Could not restore workouts from Google Sheets');
+      }
+    } catch (err: any) {
+      setRestoreErrorText(err.message || 'Failed to restore from Google Sheets');
+    } finally {
+      setIsRestoringBackup(false);
+      setRestoreStatusText(null);
+    }
+  };
+
+  const handleEmptyStateImportCsv = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setRestoreErrorText(null);
+    setIsRestoringBackup(true);
+    setRestoreStatusText('Importing backup CSV...');
+    try {
+      const text = await file.text();
+      const res = await restoreWorkoutsFromCsvText(text);
+      if (res.success) {
+        onActivitiesRestored?.(res.activities, res.detailsMap);
+      } else {
+        setRestoreErrorText(res.error || 'Failed to import CSV backup');
+      }
+    } catch (err: any) {
+      setRestoreErrorText(err.message || 'Could not read CSV file');
+    } finally {
+      setIsRestoringBackup(false);
+      setRestoreStatusText(null);
+    }
+  };
 
   // Floating Search & Filter / Sort States
   const [searchQuery, setSearchQuery] = useState('');
@@ -545,7 +620,7 @@ export const StravaActivitiesTab: React.FC<StravaActivitiesTabProps> = ({
         </div>
         <h3 className="text-lg font-black text-white mb-2">Connect Your Strava Account</h3>
         <p className="text-xs sm:text-sm text-slate-400 mb-6 leading-relaxed">
-          Authorize FIT Track to view your synced strength workouts, runs, rides, and recent Strava activities directly inside the app.
+          Authorize FIT Track to view your synced strength workouts, runs, rides, and recent Strava activities directly inside the app — or restore your full history from a Google Sheets backup.
         </p>
         <button
           type="button"
@@ -555,6 +630,52 @@ export const StravaActivitiesTab: React.FC<StravaActivitiesTabProps> = ({
           <StravaIcon className="w-4 h-4" />
           <span>Authorize with Strava</span>
         </button>
+
+        <div className="w-full border-t border-slate-800/80 my-5 pt-5 flex flex-col items-center gap-2.5">
+          <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+            Or Restore from Backup
+          </span>
+          <div className="flex flex-wrap items-center justify-center gap-2 w-full">
+            <button
+              type="button"
+              onClick={handleEmptyStateRestoreSheets}
+              disabled={isRestoringBackup}
+              className="px-4 py-2.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
+            >
+              {isRestoringBackup && restoreStatusText ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" />
+                  <span>{restoreStatusText}</span>
+                </>
+              ) : (
+                <>
+                  <Download className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Restore from Google Sheets</span>
+                </>
+              )}
+            </button>
+
+            <input
+              ref={emptyStateCsvRef}
+              type="file"
+              accept=".csv,text/csv"
+              onChange={handleEmptyStateImportCsv}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => emptyStateCsvRef.current?.click()}
+              disabled={isRestoringBackup}
+              className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-750 border border-slate-700 text-slate-200 font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-50"
+            >
+              <Upload className="w-3.5 h-3.5 text-sky-400" />
+              <span>Import Backup CSV</span>
+            </button>
+          </div>
+          {restoreErrorText && (
+            <p className="text-xs text-rose-400 mt-1">{restoreErrorText}</p>
+          )}
+        </div>
       </div>
     );
   }
@@ -582,41 +703,51 @@ export const StravaActivitiesTab: React.FC<StravaActivitiesTabProps> = ({
       {/* CATEGORY FILTER TABS: All, Swim, Bike, Run, Gym (EXACT ORDER) */}
       {/* ========================================================= */}
       <div className="w-full">
-        <div className="w-full flex items-center h-[34px] rounded-[12px] border-[0.8px] border-[#324158] overflow-hidden">
+        <div className="w-full flex items-center h-[36px] rounded-[12px] border-[0.8px] border-[#324158] overflow-hidden">
           {(['All', 'Swim', 'Bike', 'Run', 'Gym'] as const).map((cat, idx) => {
             const count = categoryCounts[cat] || 0;
             const isActive = selectedCategory === cat;
+            const activeTabStyle =
+              cat === 'Swim'
+                ? 'bg-sky-500 text-slate-950 font-extrabold shadow-[inset_0_2px_4px_rgba(0,0,0,0.18)]'
+                : cat === 'Bike'
+                ? 'bg-orange-500 text-slate-950 font-extrabold shadow-[inset_0_2px_4px_rgba(0,0,0,0.18)]'
+                : cat === 'Run'
+                ? 'bg-rose-500 text-white font-extrabold shadow-[inset_0_2px_4px_rgba(0,0,0,0.18)]'
+                : cat === 'Gym'
+                ? 'bg-emerald-500 text-slate-950 font-extrabold shadow-[inset_0_2px_4px_rgba(0,0,0,0.18)]'
+                : 'bg-[#eeeeee] text-slate-900 font-extrabold shadow-[inset_0_2px_4px_rgba(0,0,0,0.18)]';
             return (
               <button
                 key={cat}
                 type="button"
                 onClick={() => setSelectedCategory(cat)}
-                className={`split-pill-item flex-1 min-w-[60px] sm:min-w-0 h-full px-1.5 sm:px-3 text-xs font-bold whitespace-nowrap flex items-center justify-center gap-1.5 transition-all cursor-pointer rounded-none outline-none focus:outline-none focus:ring-0 ${
+                className={`split-pill-item flex-1 min-w-0 h-full px-1 sm:px-3 text-[11px] sm:text-xs font-bold whitespace-nowrap flex items-center justify-center gap-1 sm:gap-1.5 transition-all cursor-pointer rounded-none outline-none focus:outline-none focus:ring-0 ${
                   idx > 0 ? 'border-l-[0.8px] border-l-[#0f172b]' : ''
                 } ${
                   isActive
-                    ? 'bg-[#eeeeee] text-slate-900 font-extrabold shadow-[inset_0_2px_4px_rgba(0,0,0,0.18)]'
+                    ? activeTabStyle
                     : 'bg-white hover:bg-slate-50 text-slate-700 hover:text-slate-900'
                 }`}
               >
                 {cat === 'All' && (
-                  <InfinityIcon className="w-3.5 h-3.5 shrink-0 text-amber-500" strokeWidth={2.5} />
+                  <InfinityIcon className="hidden min-[420px]:block w-3.5 h-3.5 shrink-0 text-amber-500" strokeWidth={2.5} />
                 )}
                 {cat === 'Swim' && (
-                  <Waves className="w-3.5 h-3.5 shrink-0 text-sky-400" />
+                  <Waves className={`hidden min-[420px]:block w-3.5 h-3.5 shrink-0 ${isActive ? 'text-slate-950' : 'text-sky-500'}`} />
                 )}
                 {cat === 'Bike' && (
-                  <Bike className="w-3.5 h-3.5 shrink-0 text-amber-500" />
+                  <Bike className={`hidden min-[420px]:block w-3.5 h-3.5 shrink-0 ${isActive ? 'text-slate-950' : 'text-orange-500'}`} />
                 )}
                 {cat === 'Run' && (
-                  <Footprints className="w-3.5 h-3.5 shrink-0 text-emerald-500" />
+                  <Footprints className={`hidden min-[420px]:block w-3.5 h-3.5 shrink-0 ${isActive ? 'text-white' : 'text-rose-500'}`} />
                 )}
                 {cat === 'Gym' && (
-                  <Dumbbell className="w-3.5 h-3.5 shrink-0 text-indigo-400" />
+                  <Dumbbell className={`hidden min-[420px]:block w-3.5 h-3.5 shrink-0 ${isActive ? 'text-slate-950' : isLight ? 'text-emerald-600' : 'text-emerald-400'}`} />
                 )}
                 <span>{cat}</span>
                 <span
-                  className="inline-flex items-center justify-center text-[10px] px-1 pt-[1px] h-[18px] min-w-[24px] rounded-[8px] font-mono leading-[12px] border-[0.8px] border-[#8b8c97] bg-slate-100 text-slate-700"
+                  className="inline-flex items-center justify-center text-[9px] sm:text-[10px] px-1 pt-[1px] h-[17px] sm:h-[18px] min-w-[18px] sm:min-w-[24px] rounded-[7px] sm:rounded-[8px] font-mono tabular-nums leading-[12px] border-[0.8px] border-[#8b8c97] bg-slate-100 text-slate-700"
                 >
                   {count}
                 </span>
@@ -971,11 +1102,23 @@ export const StravaActivitiesTab: React.FC<StravaActivitiesTabProps> = ({
             const classification = classifyActivity(act);
             const details = activityDetails[activityId];
             const metrics = formatSportMetrics(act, details);
-            const isIgnored = Boolean(details?.calibration?.isIgnoredFromTrainingStatus);
+            const isIgnored = Boolean(
+              details?.calibration?.isIgnoredFromTrainingStatus ?? act.isIgnoredFromTrainingStatus
+            );
             const isNew = isActivityNew(act);
             const showNew = isNew && !isIgnored;
-            const hasCalibration = Boolean(details?.calibration);
-            const duration = details?.calibration?.calibratedMovingTimeSec ?? act.moving_time ?? act.elapsed_time ?? 0;
+            const hasCalibration = details?.calibration
+              ? hasActualActivityCalibration(details.calibration)
+              : Boolean(act.hasActualCalibration);
+            const showCalibrated = hasCalibration && !isIgnored;
+            const efBadgeLabel = !isIgnored ? getActivityEfBadgeLabel(act, details) : null;
+            const showEfBadge = Boolean(efBadgeLabel);
+            const duration =
+              details?.calibration?.calibratedMovingTimeSec ??
+              act.calibratedMovingTimeSec ??
+              act.moving_time ??
+              act.elapsed_time ??
+              0;
             const tssResult = calculateActivityTSS(act, details, athleteProfile);
             const tssValue = tssResult ? tssResult.tss : null;
             const longestLapM = getLongestLapDistanceM(act, details);
@@ -1009,11 +1152,57 @@ export const StravaActivitiesTab: React.FC<StravaActivitiesTabProps> = ({
                   {getCategoryIcon(classification.category, 'w-5 h-5', isLight)}
                 </div>
 
-                {/* 4.b: "New" badge flush in top-right corner (omitted if Ignored) */}
-                {showNew && (
-                  <div className="absolute top-0 right-0 px-2.5 py-1 rounded-tr-2xl rounded-bl-xl bg-emerald-500/15 border-l border-b border-emerald-500/30 text-emerald-400 text-[10px] font-black uppercase tracking-wider flex items-center gap-1 z-10 shadow-xs">
-                    <Sparkles className="w-2.5 h-2.5" />
-                    <span>New</span>
+                {/* 4.b: Top-right badges: Selected EF/PaHR, Calibrated & New flush in top-right corner */}
+                {(showEfBadge || showCalibrated || showNew) && (
+                  <div className="absolute top-0 right-0 flex items-center z-10 pointer-events-none">
+                    {showEfBadge && (
+                      <div
+                        className={`px-2.5 py-1 flex items-center gap-1 border-l border-b text-[10px] font-black font-mono normal-case tracking-tight shadow-xs ${
+                          showCalibrated || showNew ? 'rounded-bl-xl' : 'rounded-tr-2xl rounded-bl-xl'
+                        } ${
+                          isLight
+                            ? 'bg-emerald-100/95 border-emerald-300 text-emerald-800'
+                            : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                        }`}
+                      >
+                        <span>{efBadgeLabel}</span>
+                      </div>
+                    )}
+                    {showCalibrated && (
+                      <div
+                        className={`px-2.5 py-1 flex items-center gap-1 border-l border-b text-[10px] font-black uppercase tracking-wider shadow-xs ${
+                          showNew
+                            ? showEfBadge
+                              ? ''
+                              : 'rounded-bl-xl'
+                            : showEfBadge
+                            ? 'rounded-tr-2xl'
+                            : 'rounded-tr-2xl rounded-bl-xl'
+                        } ${
+                          isLight
+                            ? 'bg-amber-100/90 border-amber-300 text-amber-800'
+                            : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+                        }`}
+                      >
+                        <span>Calibrated</span>
+                      </div>
+                    )}
+                    {showNew && (
+                      <div
+                        className={`px-2.5 py-1 rounded-tr-2xl ${
+                          showCalibrated || showEfBadge
+                            ? 'border-l border-b'
+                            : 'rounded-bl-xl border-l border-b'
+                        } text-[10px] font-black uppercase tracking-wider flex items-center gap-1 shadow-xs ${
+                          isLight
+                            ? 'bg-emerald-100/90 border-emerald-300 text-emerald-800'
+                            : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                        }`}
+                      >
+                        <Sparkles className="w-2.5 h-2.5" />
+                        <span>New</span>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1082,7 +1271,17 @@ export const StravaActivitiesTab: React.FC<StravaActivitiesTabProps> = ({
                 <div className="pt-2.5 pb-8 pl-13 pr-3.5 flex flex-col gap-1.5">
                   {/* Title & Subtype Row */}
                   <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0 pr-12">
+                    <div
+                      className={`min-w-0 ${
+                        (showCalibrated || showEfBadge) && showNew
+                          ? 'pr-36'
+                          : showEfBadge
+                          ? 'pr-28'
+                          : showCalibrated || showNew
+                          ? 'pr-16'
+                          : 'pr-2'
+                      }`}
+                    >
                       <h4
                         className={`text-sm sm:text-base font-extrabold transition-colors truncate ${
                           isLight
@@ -1105,24 +1304,13 @@ export const StravaActivitiesTab: React.FC<StravaActivitiesTabProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
-                      {/* Ignored or Calibrated Badge */}
-                      {isIgnored ? (
+                    {isIgnored && (
+                      <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-500/10 border border-rose-500/25 text-rose-500 text-[10px] font-bold">
                           <span>Ignored</span>
                         </span>
-                      ) : hasCalibration ? (
-                        <span
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[10px] font-bold ${
-                            isLight
-                              ? 'bg-amber-50 border-amber-300 text-amber-800'
-                              : 'bg-amber-500/10 border-amber-500/25 text-amber-300'
-                          }`}
-                        >
-                          <span>Calibrated</span>
-                        </span>
-                      ) : null}
-                    </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Primary Metrics Row Tailored to Sport */}
@@ -1422,8 +1610,18 @@ export const StravaActivitiesTab: React.FC<StravaActivitiesTabProps> = ({
                       )}
                     </div>
                     <div className="grid grid-cols-5 gap-1">
-                      {(['All', 'Bike', 'Run', 'Swim', 'Gym'] as const).map((cat) => {
+                      {(['All', 'Swim', 'Bike', 'Run', 'Gym'] as const).map((cat) => {
                         const isActive = selectedCategory === cat;
+                        const activeBtnClass =
+                          cat === 'Swim'
+                            ? 'bg-sky-500 text-slate-950 border-sky-400 font-black shadow-xs'
+                            : cat === 'Bike'
+                            ? 'bg-orange-500 text-slate-950 border-orange-400 font-black shadow-xs'
+                            : cat === 'Run'
+                            ? 'bg-rose-500 text-white border-rose-400 font-black shadow-xs'
+                            : cat === 'Gym'
+                            ? 'bg-emerald-500 text-slate-950 border-emerald-400 font-black shadow-xs'
+                            : 'bg-amber-500 text-slate-950 border-amber-400 font-black shadow-xs';
                         return (
                           <button
                             key={cat}
@@ -1431,17 +1629,17 @@ export const StravaActivitiesTab: React.FC<StravaActivitiesTabProps> = ({
                             onClick={() => setSelectedCategory(cat)}
                             className={`py-1.5 px-1 rounded-xl text-xs font-bold flex flex-col items-center justify-center gap-1 transition-all cursor-pointer border ${
                               isActive
-                                ? 'bg-amber-500 text-slate-950 border-amber-400 font-black shadow-xs'
+                                ? activeBtnClass
                                 : isLight
                                 ? 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
                                 : 'bg-slate-800/70 hover:bg-slate-800 text-slate-300 border-slate-700/60'
                             }`}
                           >
-                            {cat === 'All' && <InfinityIcon className="w-3.5 h-3.5" />}
-                            {cat === 'Bike' && <Bike className="w-3.5 h-3.5" />}
-                            {cat === 'Run' && <Footprints className="w-3.5 h-3.5" />}
-                            {cat === 'Swim' && <Waves className="w-3.5 h-3.5" />}
-                            {cat === 'Gym' && <Dumbbell className="w-3.5 h-3.5" />}
+                            {cat === 'All' && <InfinityIcon className={`w-3.5 h-3.5 ${isActive ? 'text-slate-950' : 'text-amber-500'}`} />}
+                            {cat === 'Swim' && <Waves className={`w-3.5 h-3.5 ${isActive ? 'text-slate-950' : 'text-sky-400'}`} />}
+                            {cat === 'Bike' && <Bike className={`w-3.5 h-3.5 ${isActive ? 'text-slate-950' : 'text-orange-400'}`} />}
+                            {cat === 'Run' && <Footprints className={`w-3.5 h-3.5 ${isActive ? 'text-white' : 'text-rose-400'}`} />}
+                            {cat === 'Gym' && <Dumbbell className={`w-3.5 h-3.5 ${isActive ? 'text-slate-950' : isLight ? 'text-emerald-600' : 'text-emerald-400'}`} />}
                             <span className="text-[11px] leading-tight">{cat}</span>
                           </button>
                         );

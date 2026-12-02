@@ -33,7 +33,16 @@ import {
   ensureStravaActivityRecord,
   saveCachedStravaNewActivityIds,
   saveStravaActivityDetails,
+  deleteCachedStravaActivityRecords,
   markActivityAsDeleted,
+  getDeletedActivityIds,
+  getLastAppOpenTime,
+  setLastAppOpenTime,
+  hasActualActivityCalibration,
+  calculateActivityTSS,
+  createActivityThresholdSnapshot,
+  computeActivityEfAndDecoupling,
+  batchSaveStravaActivityRecords,
   StravaActivity,
   StravaActivityDetailsRecord,
 } from './utils/stravaActivities';
@@ -61,11 +70,15 @@ import {
   StreamDownloaderProgress,
 } from './utils/activityStreamDownloader';
 import { Settings, Activity, Moon, Heart, Zap, Sparkles, TrendingUp, RotateCw, FileSpreadsheet, Loader2, CloudCheck, CheckCircle2 } from 'lucide-react';
+import {
+  initFirebaseCloudVault,
+  onCloudVaultHydrated,
+  notifyLocalSettingsChanged,
+} from './utils/firebaseCloudSync';
 import { RecoveryView } from './components/RecoveryView';
 import { FitnessTab } from './components/FitnessTab';
 import { PerformanceTab } from './components/PerformanceTab';
 import { CoachTab } from './components/CoachTab';
-import { computeFitnessTimeline, calculateTriathlonFitnessIndex } from './utils/fitnessEngine';
 import type { DailyRecoveryLog } from './types/recovery';
 import {
   loadRecoveryLogs,
@@ -80,9 +93,16 @@ import {
   isDemoModeActive,
   setDemoModeActive,
   generateDemoActivities,
-  generateDemoRecoveryLogs,
+  ensureSandboxDemoActivities,
+  ensureSandboxGarminReadinessLogs,
+  setSandboxReadinessCleared,
   seedDemoActivityDetails,
+  clearAllDemoActivityRecordsFromDb,
   isDemoActivityId,
+  isLegacyDemoActivityId,
+  LEGACY_DEMO_ACTIVITY_IDS,
+  isDemoRecoveryLogId,
+  isLegacyDemoRecoveryLogId,
 } from './utils/demoData';
 
 const STORAGE_KEYS = {
@@ -113,6 +133,7 @@ export default function App() {
     setTheme(newTheme);
     try {
       localStorage.setItem(STORAGE_KEYS.THEME, newTheme);
+      notifyLocalSettingsChanged(['profile']);
     } catch {}
   };
 
@@ -136,6 +157,7 @@ export default function App() {
     setDisplayDensity(newDensity);
     try {
       localStorage.setItem(STORAGE_KEYS.DISPLAY_DENSITY, String(newDensity));
+      notifyLocalSettingsChanged(['profile']);
     } catch {}
   };
 
@@ -169,9 +191,11 @@ export default function App() {
   };
 
   // -------------------------------------------------------------
-  // Navigation & Recovery Tracking State
+  // Navigation & Global Goal State (Shared across Fitness & Performance)
   // -------------------------------------------------------------
   const [activeMainTab, setActiveMainTab] = useState<'activities' | 'recovery' | 'fitness' | 'performance' | 'coach'>('activities');
+  const [globalTriDistance, setGlobalTriDistance] = useState<'sprint' | 'olympic' | 'middle_70_3' | 'ironman'>('middle_70_3');
+  const [globalBikeCourseProfile, setGlobalBikeCourseProfile] = useState<'flat' | 'rolling_800m' | 'hilly'>('rolling_800m');
   
   // Garmin Connect state
   const [isGarminSyncOpen, setIsGarminSyncOpen] = useState(false);
@@ -216,7 +240,24 @@ export default function App() {
     try {
       const explicitDisconnect = localStorage.getItem('fit_track_garmin_disconnected') === 'true';
       if (explicitDisconnect) return [];
-      return loadRecoveryLogs();
+      const loaded = loadRecoveryLogs();
+      if (isAIStudioEnvironment()) {
+        const seeded = ensureSandboxGarminReadinessLogs(loaded);
+        const hadLegacyDemo = loaded.some((l) => isLegacyDemoRecoveryLogId(l.id));
+        const hadHealthDemo = loaded.some((l) => isDemoRecoveryLogId(l.id));
+        const hasHealthDemoNow = seeded.some((l) => isDemoRecoveryLogId(l.id));
+        if (seeded.length !== loaded.length || hadLegacyDemo || hadHealthDemo !== hasHealthDemoNow) {
+          saveRecoveryLogs(seeded);
+        }
+        return seeded;
+      }
+      const withoutDemo = loaded.filter(
+        (l) => !isDemoRecoveryLogId(l.id) && !isLegacyDemoRecoveryLogId(l.id)
+      );
+      if (withoutDemo.length !== loaded.length) {
+        saveRecoveryLogs(withoutDemo);
+      }
+      return withoutDemo;
     } catch {
       return [];
     }
@@ -224,6 +265,46 @@ export default function App() {
 
   const [sheetsLastSynced, setSheetsLastSynced] = useState<number | null>(() => getLastGoogleSheetsSyncTime());
   const [isSheetsSyncing, setIsSheetsSyncing] = useState(false);
+
+  // Track if the previous time the app was opened was more than 1 hour ago (> 3,600,000 ms)
+  const shouldAutoSyncOnReopenRef = useRef<boolean>((() => {
+    const now = Date.now();
+    const previousOpenMs = getLastAppOpenTime();
+    setLastAppOpenTime(now);
+    return previousOpenMs > 0 && now - previousOpenMs > 60 * 60 * 1000;
+  })());
+
+  useEffect(() => {
+    const unsubVault = initFirebaseCloudVault();
+    const unsubHydrate = onCloudVaultHydrated((snapshot) => {
+      if (snapshot.athleteProfile) setAthleteProfile(snapshot.athleteProfile);
+      if (snapshot.theme) setTheme(snapshot.theme);
+      if (snapshot.displayDensity !== undefined) setDisplayDensity(snapshot.displayDensity);
+      if (snapshot.brandTitle) setBrandTitle(snapshot.brandTitle);
+      if (snapshot.brandSubtitle) setBrandSubtitle(snapshot.brandSubtitle);
+      if (snapshot.globalTriDistance) setGlobalTriDistance(snapshot.globalTriDistance);
+      if (snapshot.globalBikeCourseProfile) setGlobalBikeCourseProfile(snapshot.globalBikeCourseProfile);
+      if (snapshot.athleteGoals) setAthleteGoals(snapshot.athleteGoals);
+      if (snapshot.recoveryLogs) setRecoveryLogs(snapshot.recoveryLogs);
+      if (snapshot.stravaToken !== undefined) setStravaToken(snapshot.stravaToken);
+      if (snapshot.stravaAthlete !== undefined) setAthleteName(snapshot.stravaAthlete);
+      if (snapshot.stravaAutoRefreshOnOpen !== undefined) setAutoRefreshOnOpen(snapshot.stravaAutoRefreshOnOpen);
+      if (snapshot.garminEmail !== undefined) setGarminEmail(snapshot.garminEmail);
+      if (snapshot.garminConnected !== undefined) setGarminConnected(snapshot.garminConnected);
+      if (snapshot.googleUserEmail) {
+        setGoogleUserEmail(snapshot.googleUserEmail);
+        setIsGoogleConnected(true);
+      }
+      if (snapshot.googleSpreadsheetId) {
+        setGoogleSheetUrl(`https://docs.google.com/spreadsheets/d/${snapshot.googleSpreadsheetId}/edit`);
+      }
+    });
+
+    return () => {
+      unsubVault();
+      unsubHydrate();
+    };
+  }, []);
 
   useEffect(() => {
     const handleSyncUpdate = (e: any) => {
@@ -300,6 +381,7 @@ export default function App() {
   };
 
   const handleResetRecoveryDefaults = () => {
+    setSandboxReadinessCleared(true);
     const cleared = resetRecoveryLogsToDefaults();
     setRecoveryLogs(cleared);
   };
@@ -334,16 +416,36 @@ export default function App() {
     return localStorage.getItem(STORAGE_KEYS.STRAVA_ATHLETE) || null;
   });
 
-  const [stravaActivities, setStravaActivities] = useState<StravaActivity[]>(() => getCachedStravaActivities());
+  const [stravaActivities, setStravaActivities] = useState<StravaActivity[]>(() => {
+    const cached = getCachedStravaActivities();
+    const hasLegacyDemo = cached.some((a) => isLegacyDemoActivityId(a.id));
+    const cleaned = hasLegacyDemo ? cached.filter((a) => !isLegacyDemoActivityId(a.id)) : cached;
+
+    if (!isAIStudioEnvironment()) {
+      const withoutDemo = cleaned.filter((a) => !isDemoActivityId(a.id));
+      if (withoutDemo.length !== cached.length) {
+        saveCachedStravaActivities(withoutDemo);
+      }
+      return withoutDemo;
+    }
+
+    if (isDemoModeActive() || hasLegacyDemo || cleaned.some((a) => isDemoActivityId(a.id))) {
+      setDemoModeActive(true);
+      const syncedDemo = ensureSandboxDemoActivities(cleaned);
+      if (hasLegacyDemo || syncedDemo.length !== cleaned.length) {
+        saveCachedStravaActivities(syncedDemo);
+      }
+      return syncedDemo;
+    }
+
+    if (hasLegacyDemo) {
+      saveCachedStravaActivities(cleaned);
+    }
+    return cleaned;
+  });
   const [stravaActivityDetails, setStravaActivityDetails] = useState<Record<string, StravaActivityDetailsRecord>>({});
 
-  const headerFitnessIndex = useMemo(() => {
-    const timeline = computeFitnessTimeline(stravaActivities, stravaActivityDetails, athleteProfile, 45);
-    const latest = timeline.length > 0 ? timeline[timeline.length - 1] : null;
-    if (!latest) return 85;
-    const res = calculateTriathlonFitnessIndex(latest.swimCtl, latest.bikeCtl, latest.runCtl, 'middle_70_3', athleteGoals);
-    return Math.round(res.tfi);
-  }, [stravaActivities, stravaActivityDetails, athleteProfile, athleteGoals]);
+
 
   const activityDetailsInProgress = useRef(new Set<string>());
   const [isLoadingStravaActivities, setIsLoadingStravaActivities] = useState(false);
@@ -374,10 +476,23 @@ export default function App() {
   const isAIStudioEnv = useMemo(() => isAIStudioEnvironment(), []);
   const [isDemoActive, setIsDemoActive] = useState<boolean>(() => isDemoModeActive());
 
+  const handleLoadSandboxGarminReadiness = useCallback(() => {
+    if (!isAIStudioEnvironment()) return;
+    setSandboxReadinessCleared(false);
+    localStorage.removeItem('fit_track_garmin_disconnected');
+    const current = loadRecoveryLogs();
+    const seeded = ensureSandboxGarminReadinessLogs(current, true);
+    saveRecoveryLogs(seeded);
+    setRecoveryLogs(seeded);
+    setGarminConnected(true);
+  }, []);
+
   const handleLoadDemoData = useCallback(() => {
     if (!isAIStudioEnvironment()) return;
+    setSandboxReadinessCleared(false);
+    localStorage.removeItem('fit_track_garmin_disconnected');
     const demoActs = generateDemoActivities();
-    const demoLogs = generateDemoRecoveryLogs();
+    const demoLogs = ensureSandboxGarminReadinessLogs(loadRecoveryLogs(), true);
     saveCachedStravaActivities(demoActs);
     setStravaActivities(demoActs);
     saveRecoveryLogs(demoLogs);
@@ -394,12 +509,26 @@ export default function App() {
   }, []);
 
   const handleClearDemoData = useCallback(() => {
+    setSandboxReadinessCleared(true);
     setDemoModeActive(false);
     setIsDemoActive(false);
     saveCachedStravaActivities([]);
     setStravaActivities([]);
-    saveRecoveryLogs([]);
-    setRecoveryLogs([]);
+    setStravaActivityDetails((prev) => {
+      const next: Record<string, StravaActivityDetailsRecord> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (!isDemoActivityId(k) && !isLegacyDemoActivityId(k)) {
+          next[k] = v;
+        }
+      }
+      return next;
+    });
+    void clearAllDemoActivityRecordsFromDb();
+    const genuineRecovery = loadRecoveryLogs().filter(
+      (l) => !isDemoRecoveryLogId(l.id) && !isLegacyDemoRecoveryLogId(l.id)
+    );
+    saveRecoveryLogs(genuineRecovery);
+    setRecoveryLogs(genuineRecovery);
     saveAthleteGoals([]);
     setAthleteGoals([]);
   }, []);
@@ -448,11 +577,17 @@ export default function App() {
     }
   }, [displayDensity]);
 
-  // Synchronize activities whenever rename rules or batch processing updates local activities
+  // Synchronize activities and migrated details whenever rename rules, calibration republishing, or batch processing updates local activities
   useEffect(() => {
     const handleUpdate = (e: any) => {
       if (e.detail?.activities && Array.isArray(e.detail.activities)) {
         setStravaActivities([...e.detail.activities]);
+      }
+      if (e.detail?.newDetailsRecord && e.detail?.newActivityId) {
+        setStravaActivityDetails((prev) => ({
+          ...prev,
+          [String(e.detail.newActivityId)]: e.detail.newDetailsRecord,
+        }));
       }
     };
     window.addEventListener('fit_track_activities_updated', handleUpdate);
@@ -537,10 +672,40 @@ export default function App() {
   };
 
   const handleDeleteActivity = (activityId: string | number) => {
+    const idStr = String(activityId);
     markActivityAsDeleted(activityId);
+    void deleteCachedStravaActivityRecords([idStr]);
     setStravaActivities((prev) =>
-      prev.map((a) => (String(a.id) === String(activityId) ? { ...a, isDeleted: true } : a))
+      prev.map((a) =>
+        String(a.id) === idStr
+          ? {
+              ...a,
+              isDeleted: true,
+              distance: 0,
+              moving_time: 0,
+              elapsed_time: 0,
+              average_speed: 0,
+              max_speed: 0,
+              average_heartrate: undefined,
+              max_heartrate: undefined,
+              average_watts: undefined,
+              weighted_average_watts: undefined,
+              max_watts: undefined,
+              average_cadence: undefined,
+              calories: undefined,
+              suffer_score: undefined,
+              laps: undefined,
+              splits_metric: undefined,
+            }
+          : a
+      )
     );
+    setStravaActivityDetails((prev) => {
+      if (!prev[idStr]) return prev;
+      const next = { ...prev };
+      delete next[idStr];
+      return next;
+    });
   };
 
   const handleRenameActivity = (activityId: string | number, newName: string) => {
@@ -589,13 +754,52 @@ export default function App() {
     }
   };
 
+  const handleActivitiesRestored = (
+    restoredActivities: StravaActivity[],
+    restoredDetailsMap: Record<string, StravaActivityDetailsRecord>,
+    restoredHealthLogs?: DailyRecoveryLog[]
+  ) => {
+    setIsDemoActive(false);
+    setStravaActivities(restoredActivities);
+    setStravaActivityDetails((prev) => ({
+      ...prev,
+      ...restoredDetailsMap,
+    }));
+    const sheetId = getCachedSpreadsheetId();
+    if (sheetId) {
+      setGoogleSheetUrl(`https://docs.google.com/spreadsheets/d/${sheetId}/edit`);
+    }
+    if (restoredHealthLogs && restoredHealthLogs.length > 0) {
+      setRecoveryLogs((prev) => {
+        const next = [...prev];
+        for (const item of restoredHealthLogs) {
+          const idx = next.findIndex((l) => l.date === item.date);
+          if (idx >= 0) {
+            next[idx] = { ...next[idx], ...item };
+          } else {
+            next.push(item);
+          }
+        }
+        next.sort((a, b) => a.date.localeCompare(b.date));
+        saveRecoveryLogs(next);
+        return next;
+      });
+    }
+  };
+
   // -------------------------------------------------------------
   // Strava Activities Synchronization
   // -------------------------------------------------------------
-  const refreshStravaActivities = async (accessToken: string | null = stravaToken) => {
+  const refreshStravaActivities = async (
+    accessToken: string | null = stravaToken,
+    options?: { useAfterMostRecent?: boolean }
+  ) => {
     if (!accessToken) return;
     setIsLoadingStravaActivities(true);
     setStravaActivitiesError(null);
+    const existingIdsBeforeSync = new Set(
+      getCachedStravaActivities().map((a) => String(a.id))
+    );
     try {
       let currentToken = accessToken;
       let tokenWasRefreshed = false;
@@ -609,13 +813,13 @@ export default function App() {
 
       let data: StravaActivity[];
       try {
-        data = await syncStravaActivitiesDelta(currentToken);
+        data = await syncStravaActivitiesDelta(currentToken, undefined, options);
       } catch (err) {
         if (tokenWasRefreshed || !isStravaAuthorizationError(err)) throw err;
         currentToken = await refreshStravaAccessToken();
         setStravaToken(currentToken);
         localStorage.setItem(STORAGE_KEYS.STRAVA_TOKEN, currentToken);
-        data = await syncStravaActivitiesDelta(currentToken);
+        data = await syncStravaActivitiesDelta(currentToken, undefined, options);
       }
 
       setStravaActivities(data);
@@ -626,7 +830,25 @@ export default function App() {
       records.forEach((rec) => {
         if (rec) detailMap[rec.id] = rec;
       });
-      setStravaActivityDetails((prev) => ({ ...prev, ...detailMap }));
+      const mergedDetails = { ...stravaActivityDetails, ...detailMap };
+      setStravaActivityDetails(mergedDetails);
+
+      // If we refreshed the Strava activity list and saw new activities (or activities missing streams),
+      // immediately fetch their stream data in the background once the activity list is refreshed
+      const newActivities = data.filter((a) => !existingIdsBeforeSync.has(String(a.id)));
+      if (newActivities.length > 0 || data.length > 0) {
+        void startBackgroundStreamDownload({
+          activities: newActivities.length > 0 ? [...newActivities, ...data] : data,
+          stravaToken: currentToken,
+          cachedDetails: mergedDetails,
+          onActivityDownloaded: (record) => {
+            setStravaActivityDetails((current) => ({
+              ...current,
+              [String(record.id)]: record,
+            }));
+          },
+        });
+      }
 
       // Requirement: Auto-backup to Google Sheets as soon as activity data arrives
       if (getGoogleAccessToken()) {
@@ -707,12 +929,44 @@ export default function App() {
     }
   };
 
-  // Auto-fetch Strava activities if connected and empty
+  // Auto-fetch Strava activities if connected and empty, OR if app was reopened > 1 hour since last open
   useEffect(() => {
-    if (stravaToken && stravaActivities.length === 0) {
-      refreshStravaActivities();
+    if (!stravaToken) return;
+    if (stravaActivities.length === 0) {
+      shouldAutoSyncOnReopenRef.current = false;
+      void refreshStravaActivities(stravaToken, { useAfterMostRecent: true });
+    } else if (shouldAutoSyncOnReopenRef.current && !isLoadingStravaActivities) {
+      shouldAutoSyncOnReopenRef.current = false;
+      lastAutoSyncTimeRef.current = Date.now();
+      void refreshStravaActivities(stravaToken, { useAfterMostRecent: true });
     }
   }, [stravaToken]);
+
+  // Also check when reopening / returning to the app tab if the last logged app open was > 1 hour ago
+  useEffect(() => {
+    const checkReopenInterval = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      const previousOpenMs = getLastAppOpenTime();
+      setLastAppOpenTime(now);
+      if (
+        previousOpenMs > 0 &&
+        now - previousOpenMs > 60 * 60 * 1000 &&
+        stravaToken &&
+        !isLoadingStravaActivities
+      ) {
+        lastAutoSyncTimeRef.current = now;
+        void refreshStravaActivities(stravaToken, { useAfterMostRecent: true });
+      }
+    };
+
+    document.addEventListener('visibilitychange', checkReopenInterval);
+    window.addEventListener('focus', checkReopenInterval);
+    return () => {
+      document.removeEventListener('visibilitychange', checkReopenInterval);
+      window.removeEventListener('focus', checkReopenInterval);
+    };
+  }, [stravaToken, isLoadingStravaActivities]);
 
   // Auto-refresh on open: trigger delta sync whenever navigating to the Activities tab
   const prevActiveTabRef = useRef<string | null>(null);
@@ -726,7 +980,7 @@ export default function App() {
       const now = Date.now();
       if (now - lastAutoSyncTimeRef.current > 5000 && !isLoadingStravaActivities) {
         lastAutoSyncTimeRef.current = now;
-        void refreshStravaActivities();
+        void refreshStravaActivities(stravaToken, { useAfterMostRecent: true });
       }
     }
   }, [activeMainTab, autoRefreshOnOpen, stravaToken, isLoadingStravaActivities]);
@@ -740,19 +994,169 @@ export default function App() {
         let allCached = await getAllCachedStravaActivityRecords();
         if (cancelled) return;
 
+        // Purge any removed legacy demo-act-* records and any deleted activity records from IndexedDB and memory
+        const deletedIds = getDeletedActivityIds();
+        stravaActivities.forEach((a) => {
+          if (a.isDeleted) deletedIds.add(String(a.id));
+        });
+        const keysToPurge = Object.keys(allCached).filter(
+          (k) => isLegacyDemoActivityId(k) || deletedIds.has(k)
+        );
+        if (keysToPurge.length > 0) {
+          const filtered: Record<string, StravaActivityDetailsRecord> = {};
+          for (const [k, v] of Object.entries(allCached)) {
+            if (!isLegacyDemoActivityId(k) && !deletedIds.has(k)) {
+              filtered[k] = v;
+            }
+          }
+          allCached = filtered;
+          void deleteCachedStravaActivityRecords(
+            Array.from(new Set([...LEGACY_DEMO_ACTIVITY_IDS, ...keysToPurge]))
+          );
+        }
+
         // If demo mode is active or demo activities exist, ensure streams are seeded
-        if (isDemoModeActive() || stravaActivities.some((a) => isDemoActivityId(a.id))) {
-          const hasMissingDemoStreams = stravaActivities
-            .filter((a) => isDemoActivityId(a.id))
-            .some((a) => !allCached[a.id]?.streams);
-          if (hasMissingDemoStreams || Object.keys(allCached).length === 0) {
+        const demoActivities = stravaActivities.filter((a) => isDemoActivityId(a.id) && !a.isDeleted);
+        if (isAIStudioEnvironment() && (isDemoModeActive() || demoActivities.length > 0)) {
+          const hasMissingDemoRecords =
+            demoActivities.length === 0 ||
+            demoActivities.some((a) => !allCached[String(a.id)]);
+          if (hasMissingDemoRecords) {
             const demoDetails = await seedDemoActivityDetails();
+            if (cancelled) return;
             allCached = { ...allCached, ...demoDetails };
           }
         }
 
         if (allCached && Object.keys(allCached).length > 0) {
-          setStravaActivityDetails((current) => ({ ...allCached, ...current }));
+          setStravaActivityDetails((current) => {
+            const merged = { ...allCached, ...current };
+            deletedIds.forEach((delId) => {
+              delete merged[delId];
+            });
+            return merged;
+          });
+
+          // Backfill synchronous localStorage summary fields (hasActualCalibration, efBadgeLabel, lockedTss, thresholdSnapshot)
+          // so that all subsequent page loads display badges and locked TSS in 0ms without waiting for IndexedDB
+          const currentProfile = loadAthleteProfile();
+          let activitiesChanged = false;
+          const recordsToPersist: StravaActivityDetailsRecord[] = [];
+
+          const hydratedActivities = stravaActivities.map((act) => {
+            const idStr = String(act.id);
+            const rec = allCached[idStr];
+            const calib = rec?.calibration;
+            const hasActualCalib = calib
+              ? hasActualActivityCalibration(calib)
+              : Boolean(act.hasActualCalibration);
+            const isIgnored = Boolean(
+              calib?.isIgnoredFromTrainingStatus ?? act.isIgnoredFromTrainingStatus
+            );
+            const snapshot = createActivityThresholdSnapshot(
+              currentProfile,
+              calib?.thresholdSnapshot ?? act.thresholdSnapshot
+            );
+
+            let lockedTss =
+              typeof calib?.lockedTss === 'number'
+                ? calib.lockedTss
+                : typeof act.lockedTss === 'number'
+                ? act.lockedTss
+                : undefined;
+            let lockedTssType = calib?.lockedTssType || act.lockedTssType;
+            let lockedTssDescription = calib?.lockedTssDescription || act.lockedTssDescription;
+
+            if (lockedTss === undefined) {
+              const computedTss = calculateActivityTSS(
+                { ...act, thresholdSnapshot: snapshot },
+                rec,
+                currentProfile,
+                { forceRecalculate: true }
+              );
+              if (computedTss) {
+                lockedTss = computedTss.tss;
+                lockedTssType = computedTss.type;
+                lockedTssDescription = computedTss.description;
+              }
+            }
+
+            let efBadgeLabel = calib?.customEfBadgeLabel || act.efBadgeLabel;
+            let efValue = calib?.efValue ?? act.efValue;
+            let decouplingPct =
+              calib?.decouplingPct !== undefined ? calib.decouplingPct : act.decouplingPct;
+
+            if (!efBadgeLabel && rec) {
+              const computedEf = computeActivityEfAndDecoupling(act, rec);
+              if (computedEf && computedEf.badgeLabel) {
+                efBadgeLabel = computedEf.badgeLabel;
+                efValue = Number(computedEf.overallEf.toFixed(2));
+                decouplingPct =
+                  computedEf.decouplingPct !== null
+                    ? Number(computedEf.decouplingPct.toFixed(1))
+                    : null;
+              }
+            }
+
+            const needsActivityUpdate =
+              Boolean(act.hasActualCalibration) !== hasActualCalib ||
+              Boolean(act.isIgnoredFromTrainingStatus) !== isIgnored ||
+              act.lockedTss !== lockedTss ||
+              act.efBadgeLabel !== efBadgeLabel ||
+              !act.thresholdSnapshot;
+
+            if (rec) {
+              const recCalib = rec.calibration || {};
+              const needsRecordUpdate =
+                recCalib.lockedTss !== lockedTss ||
+                recCalib.customEfBadgeLabel !== efBadgeLabel ||
+                !recCalib.thresholdSnapshot;
+              if (needsRecordUpdate) {
+                const updatedRec: StravaActivityDetailsRecord = {
+                  ...rec,
+                  calibration: {
+                    ...recCalib,
+                    thresholdSnapshot: snapshot,
+                    lockedTss,
+                    lockedTssType,
+                    lockedTssDescription,
+                    efValue,
+                    decouplingPct,
+                    customEfBadgeLabel: efBadgeLabel,
+                  },
+                };
+                allCached[idStr] = updatedRec;
+                recordsToPersist.push(updatedRec);
+              }
+            }
+
+            if (!needsActivityUpdate) return act;
+            activitiesChanged = true;
+            return {
+              ...act,
+              hasActualCalibration: hasActualCalib || undefined,
+              isIgnoredFromTrainingStatus: isIgnored || undefined,
+              calibratedDistanceM: calib?.calibratedDistanceM ?? act.calibratedDistanceM,
+              calibratedMovingTimeSec: calib?.calibratedMovingTimeSec ?? act.calibratedMovingTimeSec,
+              thresholdSnapshot: snapshot,
+              lockedTss,
+              lockedTssType,
+              lockedTssDescription,
+              efValue,
+              decouplingPct,
+              efBadgeLabel,
+              efWarmupTrimMin: calib?.efWarmupTrimMin ?? act.efWarmupTrimMin,
+              customEfLapIndices: calib?.customEfLapIndices ?? act.customEfLapIndices,
+            };
+          });
+
+          if (recordsToPersist.length > 0) {
+            void batchSaveStravaActivityRecords(recordsToPersist);
+          }
+          if (activitiesChanged) {
+            saveCachedStravaActivities(hydratedActivities);
+            setStravaActivities(hydratedActivities);
+          }
         }
       } catch {}
     };
@@ -805,6 +1209,7 @@ export default function App() {
         setAthleteName(name);
         localStorage.setItem(STORAGE_KEYS.STRAVA_ATHLETE, name);
       }
+      notifyLocalSettingsChanged(['integrations']);
       void refreshStravaActivities(token);
     } else {
       localStorage.removeItem(STORAGE_KEYS.STRAVA_TOKEN);
@@ -816,6 +1221,7 @@ export default function App() {
       setStravaActivities([]);
       setStravaActivityDetails({});
       setAthleteName(null);
+      notifyLocalSettingsChanged(['integrations']);
     }
   };
 
@@ -833,7 +1239,9 @@ export default function App() {
       if (!container) return;
       const width = Math.min(container.clientWidth, typeof window !== 'undefined' ? window.innerWidth : container.clientWidth);
       let targetLevel = 0;
-      if (width < 540) {
+      if (width < 420) {
+        targetLevel = 4;
+      } else if (width < 540) {
         targetLevel = 3;
       } else if (width < 640) {
         targetLevel = 2;
@@ -844,8 +1252,8 @@ export default function App() {
       setNavLayoutLevel((prev) => {
         // If overflowing beyond available viewport width, increase layout level
         const maxAvail = Math.min(container.clientWidth, typeof window !== 'undefined' ? window.innerWidth : container.clientWidth);
-        if (container.scrollWidth > maxAvail + 2 && prev < 3) {
-          return Math.min(3, Math.max(prev + 1, targetLevel));
+        if (container.scrollWidth > maxAvail + 2 && prev < 4) {
+          return Math.min(4, Math.max(prev + 1, targetLevel));
         }
         return targetLevel;
       });
@@ -870,16 +1278,19 @@ export default function App() {
     const container = headerNavRef.current;
     if (!container) return;
     const maxAvail = Math.min(container.clientWidth, typeof window !== 'undefined' ? window.innerWidth : container.clientWidth);
-    if (container.scrollWidth > maxAvail + 2 && navLayoutLevel < 3) {
-      setNavLayoutLevel((l) => Math.min(3, l + 1));
+    if (container.scrollWidth > maxAvail + 2 && navLayoutLevel < 4) {
+      setNavLayoutLevel((l) => Math.min(4, l + 1));
     }
   }, [navLayoutLevel]);
 
   const showSettingsSyncText = navLayoutLevel === 0;
   const showActivityCount = navLayoutLevel < 2;
   const showTabIcons = navLayoutLevel < 3;
+  const isUltraCompactNav = navLayoutLevel >= 4;
   const buttonPaddingClass =
-    navLayoutLevel >= 3
+    navLayoutLevel >= 4
+      ? 'px-1.5 py-1.5'
+      : navLayoutLevel >= 3
       ? 'px-2 py-1.5'
       : navLayoutLevel >= 2
       ? 'px-2.5 py-1.5'
@@ -906,7 +1317,18 @@ export default function App() {
               (Demo data is strictly isolated to Google AI Studio and never appears in your published app)
             </span>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap justify-end">
+            <button
+              type="button"
+              onClick={() => {
+                handleLoadSandboxGarminReadiness();
+                setActiveMainTab('recovery');
+              }}
+              className="px-2.5 py-0.5 rounded-md bg-sky-500/15 hover:bg-sky-500/25 text-sky-600 dark:text-sky-400 font-bold border border-sky-500/30 cursor-pointer transition-colors"
+              title="Populate 87 days of Garmin Health tab telemetry on the Readiness tab"
+            >
+              87d Garmin Health
+            </button>
             {isDemoActive ? (
               <button
                 type="button"
@@ -932,7 +1354,7 @@ export default function App() {
       {/* Top Application Bar */}
       {/* ========================================================= */}
       <header
-        className={`sticky top-0 z-40 backdrop-blur-md border-b px-2 sm:px-4 py-2 transition-colors overflow-x-auto scrollbar-none ${
+        className={`sticky top-0 z-40 backdrop-blur-md border-b px-1.5 sm:px-4 py-2 transition-colors overflow-x-auto scrollbar-none ${
           theme === 'light'
             ? 'bg-white/90 border-slate-200/80 shadow-xs'
             : 'bg-[#090A0F]/90 border-slate-800/80'
@@ -940,12 +1362,12 @@ export default function App() {
       >
         <div
           ref={headerNavRef}
-          className="max-w-5xl xl:max-w-6xl mx-auto flex items-center justify-between gap-1.5 sm:gap-2 whitespace-nowrap"
+          className="max-w-5xl xl:max-w-6xl mx-auto flex items-center justify-between gap-1 sm:gap-2 whitespace-nowrap"
         >
           {/* Navigation Switcher */}
           <div
-            className="flex items-center h-[34px] rounded-[12px] border-[0.8px] border-[#324158] overflow-hidden grow shrink-0"
-            style={{ flexGrow: 1, flexShrink: 0 }}
+            className="flex items-center h-[38px] sm:h-[36px] rounded-[12px] border-[0.8px] border-[#324158] overflow-hidden grow min-w-0"
+            style={{ flexGrow: 1 }}
           >
             <button
               type="button"
@@ -959,8 +1381,8 @@ export default function App() {
                 }
                 setActiveMainTab('activities');
               }}
-              style={{ flexGrow: 1, flexShrink: 0 }}
-              className={`split-pill-item ${buttonPaddingClass} h-full grow shrink-0 text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer rounded-none outline-none focus:outline-none focus:ring-0 ${
+              style={{ flexGrow: 1 }}
+              className={`split-pill-item ${buttonPaddingClass} h-full grow min-w-0 ${isUltraCompactNav ? 'text-[11px]' : 'text-xs'} font-bold transition-all flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer rounded-none outline-none focus:outline-none focus:ring-0 ${
                 activeMainTab === 'activities'
                   ? 'bg-[#eeeeee] text-slate-900 font-extrabold shadow-[inset_0_2px_4px_rgba(0,0,0,0.18)]'
                   : 'bg-white hover:bg-slate-50 text-slate-700 hover:text-slate-900 font-bold'
@@ -973,8 +1395,8 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveMainTab('recovery')}
-              style={{ flexGrow: 1, flexShrink: 0 }}
-              className={`split-pill-item ${buttonPaddingClass} h-full grow shrink-0 text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer rounded-none outline-none focus:outline-none focus:ring-0 ${
+              style={{ flexGrow: 1 }}
+              className={`split-pill-item ${buttonPaddingClass} h-full grow min-w-0 ${isUltraCompactNav ? 'text-[11px]' : 'text-xs'} font-bold transition-all flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer rounded-none outline-none focus:outline-none focus:ring-0 ${
                 activeMainTab === 'recovery'
                   ? 'bg-[#eeeeee] text-slate-900 font-extrabold shadow-[inset_0_2px_4px_rgba(0,0,0,0.18)]'
                   : 'bg-white hover:bg-slate-50 text-slate-700 hover:text-slate-900 font-bold'
@@ -984,7 +1406,9 @@ export default function App() {
               <span className="leading-none">Readiness</span>
               {headerReadiness && Number.isFinite(headerReadiness.score) && (
                 <span
-                  className="inline-flex items-center justify-center h-[22px] px-2 rounded-[6px] border-[0.8px] border-[#9d5454] bg-[#ffcfc3] text-[#492929] text-xs font-extrabold leading-none"
+                  className={`inline-flex items-center justify-center rounded-[6px] border-[0.8px] border-[#9d5454] bg-[#ffcfc3] text-[#492929] font-extrabold leading-none tabular-nums ${
+                    isUltraCompactNav ? 'h-[18px] px-1 text-[10px]' : 'h-[22px] px-1.5 sm:px-2 text-[11px] sm:text-xs'
+                  }`}
                 >
                   {headerReadiness.score}%
                 </span>
@@ -994,8 +1418,8 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveMainTab('fitness')}
-              style={{ flexGrow: 1, flexShrink: 0 }}
-              className={`split-pill-item ${buttonPaddingClass} h-full grow shrink-0 text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer rounded-none outline-none focus:outline-none focus:ring-0 ${
+              style={{ flexGrow: 1 }}
+              className={`split-pill-item ${buttonPaddingClass} h-full grow min-w-0 ${isUltraCompactNav ? 'text-[11px]' : 'text-xs'} font-bold transition-all flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer rounded-none outline-none focus:outline-none focus:ring-0 ${
                 activeMainTab === 'fitness'
                   ? 'bg-[#eeeeee] text-slate-900 font-extrabold shadow-[inset_0_2px_4px_rgba(0,0,0,0.18)]'
                   : 'bg-white hover:bg-slate-50 text-slate-700 hover:text-slate-900 font-bold'
@@ -1003,33 +1427,27 @@ export default function App() {
             >
               {showTabIcons && <Zap className="w-3.5 h-3.5 text-indigo-500 shrink-0" />}
               <span className="leading-none">Fitness</span>
-              <span
-                className="inline-flex items-center justify-center h-[22px] px-2 rounded-[6px] border-[0.8px] border-[#1a7ec1] bg-[#defffc] text-[#051e98] text-xs font-extrabold leading-none"
-                title="Triathlon Fitness Index"
-              >
-                {headerFitnessIndex}
-              </span>
             </button>
 
             <button
               type="button"
               onClick={() => setActiveMainTab('performance')}
-              style={{ flexGrow: 1, flexShrink: 0 }}
-              className={`split-pill-item ${buttonPaddingClass} h-full grow shrink-0 text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer rounded-none outline-none focus:outline-none focus:ring-0 ${
+              style={{ flexGrow: 1 }}
+              className={`split-pill-item ${buttonPaddingClass} h-full grow min-w-0 ${isUltraCompactNav ? 'text-[11px]' : 'text-xs'} font-bold transition-all flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer rounded-none outline-none focus:outline-none focus:ring-0 ${
                 activeMainTab === 'performance'
                   ? 'bg-[#eeeeee] text-slate-900 font-extrabold shadow-[inset_0_2px_4px_rgba(0,0,0,0.18)]'
                   : 'bg-white hover:bg-slate-50 text-slate-700 hover:text-slate-900 font-bold'
               }`}
             >
               {showTabIcons && <TrendingUp className="w-3.5 h-3.5 text-cyan-600 shrink-0" />}
-              <span className="leading-none">Performance</span>
+              <span className="leading-none">{isUltraCompactNav ? 'Perform' : 'Performance'}</span>
             </button>
 
             <button
               type="button"
               onClick={() => setActiveMainTab('coach')}
-              style={{ flexGrow: 1, flexShrink: 0 }}
-              className={`split-pill-item-last ${buttonPaddingClass} h-full grow shrink-0 text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer rounded-none outline-none focus:outline-none focus:ring-0 ${
+              style={{ flexGrow: 1 }}
+              className={`split-pill-item-last ${buttonPaddingClass} h-full grow min-w-0 ${isUltraCompactNav ? 'text-[11px]' : 'text-xs'} font-bold transition-all flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer rounded-none outline-none focus:outline-none focus:ring-0 ${
                 activeMainTab === 'coach'
                   ? 'bg-[#eeeeee] text-slate-900 font-extrabold shadow-[inset_0_2px_4px_rgba(0,0,0,0.18)]'
                   : 'bg-white hover:bg-slate-50 text-slate-700 hover:text-slate-900 font-bold'
@@ -1041,7 +1459,7 @@ export default function App() {
           </div>
 
           {/* Action cluster: Settings, Strava Sync */}
-          <div className="flex items-center h-[34px] rounded-[12px] border-[0.8px] border-[#324158] overflow-hidden shrink-0">
+          <div className="flex items-center h-[38px] sm:h-[36px] rounded-[12px] border-[0.8px] border-[#324158] overflow-hidden shrink-0">
             {/* Settings & Athlete Profile Button */}
             <button
               type="button"
@@ -1050,7 +1468,7 @@ export default function App() {
                 setIsAthleteProfileOpen(true);
               }}
               title="Settings & Athlete Profile"
-              className={`split-pill-item ${buttonPaddingClass} h-full text-xs font-bold flex items-center justify-center gap-1.5 transition-all active:scale-95 cursor-pointer outline-none focus:outline-none focus:ring-0 shrink-0 bg-white hover:bg-slate-50 text-slate-700 hover:text-slate-900`}
+              className={`split-pill-item ${isUltraCompactNav ? 'px-2 py-1.5' : buttonPaddingClass} h-full text-xs font-bold flex items-center justify-center gap-1.5 transition-all active:scale-95 cursor-pointer outline-none focus:outline-none focus:ring-0 shrink-0 bg-white hover:bg-slate-50 text-slate-700 hover:text-slate-900`}
             >
               <Settings className="w-4 h-4 text-amber-400 shrink-0" />
               {showSettingsSyncText && <span className="-ml-px">Settings</span>}
@@ -1068,7 +1486,7 @@ export default function App() {
               }}
               disabled={isLoadingStravaActivities}
               title={stravaToken ? 'Sync Strava activities (smart delta sync)' : 'Connect Strava'}
-              className={`split-pill-item-last ${buttonPaddingClass} h-full text-xs font-bold flex items-center justify-center gap-1.5 transition-all active:scale-95 cursor-pointer disabled:opacity-50 shrink-0 outline-none focus:outline-none focus:ring-0 bg-white hover:bg-slate-50 text-slate-700 hover:text-slate-900`}
+              className={`split-pill-item-last ${isUltraCompactNav ? 'px-2 py-1.5' : buttonPaddingClass} h-full text-xs font-bold flex items-center justify-center gap-1.5 transition-all active:scale-95 cursor-pointer disabled:opacity-50 shrink-0 outline-none focus:outline-none focus:ring-0 bg-white hover:bg-slate-50 text-slate-700 hover:text-slate-900`}
             >
               <RotateCw
                 className={`w-3.5 h-3.5 shrink-0 ${
@@ -1209,6 +1627,7 @@ export default function App() {
             }}
             onDeleteActivity={handleDeleteActivity}
             onRenameActivity={handleRenameActivity}
+            onActivitiesRestored={handleActivitiesRestored}
           />
         ) : activeMainTab === 'recovery' ? (
           <RecoveryView
@@ -1242,6 +1661,10 @@ export default function App() {
             theme={theme}
             stravaToken={stravaToken}
             isGoogleConnected={isGoogleConnected}
+            globalTriDistance={globalTriDistance}
+            onChangeGlobalTriDistance={setGlobalTriDistance}
+            onConnectGoogle={handleConnectGoogle}
+            onActivityPublished={handleActivityPublished}
             onOpenSettings={() => {
               setProfileModalTab('goals');
               setIsAthleteProfileOpen(true);
@@ -1255,6 +1678,17 @@ export default function App() {
             athleteProfile={athleteProfile}
             goals={athleteGoals}
             theme={theme}
+            stravaToken={stravaToken}
+            isGoogleConnected={isGoogleConnected}
+            globalTriDistance={globalTriDistance}
+            onChangeGlobalTriDistance={(dist) =>
+              setGlobalTriDistance(dist === 'sprint_400m' ? 'sprint' : dist)
+            }
+            globalBikeCourseProfile={globalBikeCourseProfile}
+            onChangeGlobalBikeCourseProfile={setGlobalBikeCourseProfile}
+            onConnectGoogle={handleConnectGoogle}
+            onActivityPublished={handleActivityPublished}
+            onDeleteActivity={handleDeleteActivity}
             onOpenSettings={(tab) => {
               setProfileModalTab(tab || 'physiology');
               setIsAthleteProfileOpen(true);
@@ -1295,6 +1729,7 @@ export default function App() {
         onSaveGoals={handleSaveAthleteGoals}
         initialTab={profileModalTab}
         stravaActivities={stravaActivities}
+        stravaActivityDetails={stravaActivityDetails}
         theme={theme}
         onThemeChanged={handleThemeChanged}
         displayDensity={displayDensity}
@@ -1322,6 +1757,7 @@ export default function App() {
         onOpenGarminSync={() => setIsGarminSyncOpen(true)}
         onDisconnectGarmin={handleDisconnectGarmin}
         onActivitiesUpdated={(updated) => setStravaActivities(updated)}
+        onActivitiesRestored={handleActivitiesRestored}
         isAIStudioEnv={isAIStudioEnv}
         isDemoActive={isDemoActive}
         onLoadDemoData={handleLoadDemoData}

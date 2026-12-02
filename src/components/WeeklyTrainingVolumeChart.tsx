@@ -8,9 +8,7 @@ import {
   XAxis,
   YAxis,
   Tooltip,
-  Legend,
   CartesianGrid,
-  Cell,
 } from 'recharts';
 import {
   Clock,
@@ -78,9 +76,9 @@ export const WeeklyTrainingVolumeChart: React.FC<WeeklyTrainingVolumeChartProps>
 
   // Colors matching the app design system
   const colors = {
-    swim: '#38bdf8', // sky-400
-    bike: '#fb923c', // orange-400
-    run: '#f59e0b', // amber-500
+    swim: '#38bdf8', // sky-400 (Blue)
+    bike: '#fb923c', // orange-400 (Orange)
+    run: '#f43f5e', // rose-500 (Red)
     other: '#a78bfa', // purple-400
     totalHours: '#34d399', // emerald-400
     totalDistance: '#10b981', // emerald-500
@@ -322,7 +320,7 @@ export const WeeklyTrainingVolumeChart: React.FC<WeeklyTrainingVolumeChartProps>
               {data.bikeHours}h · {data.bikeKm}km
             </span>
           </div>
-          <div className="flex items-center justify-between text-amber-400">
+          <div className="flex items-center justify-between text-rose-400">
             <span className="flex items-center gap-1.5">
               <Footprints className="w-3 h-3" /> Run ({data.runCount})
             </span>
@@ -351,12 +349,12 @@ export const WeeklyTrainingVolumeChart: React.FC<WeeklyTrainingVolumeChartProps>
 
   return (
     <div
-      className={`rounded-2xl border p-4 sm:p-5 transition-colors ${
+      className={`rounded-2xl border px-2.5 py-3.5 sm:p-5 transition-colors ${
         isLight ? 'bg-white border-slate-200 shadow-sm' : 'bg-slate-900/60 border-slate-800'
       }`}
     >
       {/* Header and Controls */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-4 border-b border-slate-800/80">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-4 px-1 sm:px-0 border-b border-slate-800/80">
         <div>
           <div className="flex items-center gap-2">
             <div className="p-1.5 rounded-lg bg-emerald-500/10 text-emerald-400">
@@ -441,26 +439,43 @@ export const WeeklyTrainingVolumeChart: React.FC<WeeklyTrainingVolumeChartProps>
               { id: 'swim' as const, label: 'Swim' },
               { id: 'bike' as const, label: 'Bike' },
               { id: 'run' as const, label: 'Run' },
-            ].map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => setSelectedSportFilter(s.id)}
-                className={`px-2 py-1 rounded-md transition-colors cursor-pointer ${
-                  selectedSportFilter === s.id
-                    ? 'bg-sky-500 text-slate-950'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                {s.label}
-              </button>
-            ))}
+            ].map((s) => {
+              const isActive = selectedSportFilter === s.id;
+              const activeCls =
+                s.id === 'swim'
+                  ? 'bg-sky-500 text-slate-950'
+                  : s.id === 'bike'
+                  ? 'bg-orange-500 text-slate-950'
+                  : s.id === 'run'
+                  ? 'bg-rose-500 text-white'
+                  : 'bg-amber-500 text-slate-950';
+              const inactiveCls =
+                s.id === 'swim'
+                  ? 'text-sky-400 hover:text-sky-300'
+                  : s.id === 'bike'
+                  ? 'text-orange-400 hover:text-orange-300'
+                  : s.id === 'run'
+                  ? 'text-rose-400 hover:text-rose-300'
+                  : 'text-slate-400 hover:text-white';
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => setSelectedSportFilter(s.id)}
+                  className={`px-2 py-1 rounded-md transition-colors cursor-pointer ${
+                    isActive ? activeCls : inactiveCls
+                  }`}
+                >
+                  {s.label}
+                </button>
+              );
+            })}
           </div>
         </div>
       </div>
 
       {/* Summary KPI Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 my-4">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3 my-4 px-0.5 sm:px-0">
         <div
           className={`p-3 rounded-xl border ${
             isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-950/40 border-slate-800/80'
@@ -533,36 +548,37 @@ export const WeeklyTrainingVolumeChart: React.FC<WeeklyTrainingVolumeChartProps>
           <div className="mt-1 flex items-center gap-2 font-mono text-xs font-bold">
             <span className="text-sky-400">S {stats.swimPct}%</span>
             <span className="text-orange-400">B {stats.bikePct}%</span>
-            <span className="text-amber-400">R {stats.runPct}%</span>
+            <span className="text-rose-400">R {stats.runPct}%</span>
           </div>
           <div className="mt-1.5 h-1.5 w-full rounded-full bg-slate-800 flex overflow-hidden">
             <div style={{ width: `${stats.swimPct}%` }} className="bg-sky-400 h-full" />
             <div style={{ width: `${stats.bikePct}%` }} className="bg-orange-400 h-full" />
-            <div style={{ width: `${stats.runPct}%` }} className="bg-amber-400 h-full" />
+            <div style={{ width: `${stats.runPct}%` }} className="bg-rose-500 h-full" />
           </div>
         </div>
       </div>
 
       {/* Recharts Volume Chart */}
-      <div className="w-full h-80 mt-2">
+      <div className="w-full h-72 sm:h-80 mt-2">
         <ResponsiveContainer width="100%" height="100%">
           {metricMode === 'dual' ? (
             <ComposedChart
               data={weeklyData}
-              margin={{ top: 10, right: 20, left: 0, bottom: 5 }}
+              margin={{ top: 8, right: 0, left: -4, bottom: 4 }}
             >
               <CartesianGrid strokeDasharray="3 3" stroke={colors.grid} vertical={false} />
               <XAxis
                 dataKey="shortLabel"
                 stroke={colors.text}
-                fontSize={11}
+                fontSize={10}
                 tickLine={false}
                 axisLine={{ stroke: colors.grid }}
               />
               <YAxis
                 yAxisId="left"
+                width={30}
                 stroke={colors.text}
-                fontSize={11}
+                fontSize={10}
                 tickLine={false}
                 axisLine={{ stroke: colors.grid }}
                 tickFormatter={(v) => `${v}h`}
@@ -570,18 +586,14 @@ export const WeeklyTrainingVolumeChart: React.FC<WeeklyTrainingVolumeChartProps>
               <YAxis
                 yAxisId="right"
                 orientation="right"
+                width={34}
                 stroke={colors.text}
-                fontSize={11}
+                fontSize={10}
                 tickLine={false}
                 axisLine={{ stroke: colors.grid }}
                 tickFormatter={(v) => `${v}k`}
               />
               <Tooltip content={renderCustomTooltip} />
-              <Legend
-                verticalAlign="top"
-                align="right"
-                wrapperStyle={{ paddingBottom: '10px', fontSize: '11px' }}
-              />
 
               {/* Stacked Discipline Bars for Hours */}
               {(selectedSportFilter === 'all' || selectedSportFilter === 'swim') && (
@@ -652,29 +664,25 @@ export const WeeklyTrainingVolumeChart: React.FC<WeeklyTrainingVolumeChartProps>
           ) : metricMode === 'hours' ? (
             <BarChart
               data={weeklyData}
-              margin={{ top: 10, right: 10, left: 0, bottom: 5 }}
+              margin={{ top: 8, right: 4, left: -4, bottom: 4 }}
             >
               <CartesianGrid strokeDasharray="3 3" stroke={colors.grid} vertical={false} />
               <XAxis
                 dataKey="shortLabel"
                 stroke={colors.text}
-                fontSize={11}
+                fontSize={10}
                 tickLine={false}
                 axisLine={{ stroke: colors.grid }}
               />
               <YAxis
+                width={30}
                 stroke={colors.text}
-                fontSize={11}
+                fontSize={10}
                 tickLine={false}
                 axisLine={{ stroke: colors.grid }}
                 tickFormatter={(v) => `${v}h`}
               />
               <Tooltip content={renderCustomTooltip} />
-              <Legend
-                verticalAlign="top"
-                align="right"
-                wrapperStyle={{ paddingBottom: '10px', fontSize: '11px' }}
-              />
 
               {(selectedSportFilter === 'all' || selectedSportFilter === 'swim') && (
                 <Bar
@@ -713,29 +721,25 @@ export const WeeklyTrainingVolumeChart: React.FC<WeeklyTrainingVolumeChartProps>
           ) : (
             <BarChart
               data={weeklyData}
-              margin={{ top: 10, right: 10, left: 0, bottom: 5 }}
+              margin={{ top: 8, right: 4, left: -4, bottom: 4 }}
             >
               <CartesianGrid strokeDasharray="3 3" stroke={colors.grid} vertical={false} />
               <XAxis
                 dataKey="shortLabel"
                 stroke={colors.text}
-                fontSize={11}
+                fontSize={10}
                 tickLine={false}
                 axisLine={{ stroke: colors.grid }}
               />
               <YAxis
+                width={34}
                 stroke={colors.text}
-                fontSize={11}
+                fontSize={10}
                 tickLine={false}
                 axisLine={{ stroke: colors.grid }}
                 tickFormatter={(v) => `${v}k`}
               />
               <Tooltip content={renderCustomTooltip} />
-              <Legend
-                verticalAlign="top"
-                align="right"
-                wrapperStyle={{ paddingBottom: '10px', fontSize: '11px' }}
-              />
 
               {(selectedSportFilter === 'all' || selectedSportFilter === 'swim') && (
                 <Bar
@@ -779,7 +783,7 @@ export const WeeklyTrainingVolumeChart: React.FC<WeeklyTrainingVolumeChartProps>
             <span>Bike</span>
           </span>
           <span className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-sm bg-amber-500" />
+            <span className="w-2.5 h-2.5 rounded-sm bg-rose-500" />
             <span>Run</span>
           </span>
           <span className="flex items-center gap-1.5">

@@ -43,14 +43,16 @@ export const StravaStreamPlot: React.FC<StravaStreamPlotProps> = ({
   athleteProfile,
 }) => {
   const classification = classifyActivity(activity);
-  const isBikeOrTurbo = classification.subType === 'Turbo Trainer' || classification.subType === 'Bike';
+  const isTurboTrainer = classification.subType === 'Turbo Trainer';
+  const isBikeOrTurbo = isTurboTrainer || classification.subType === 'Bike';
   const isSwim = classification.category === 'Swim';
   const isRun = classification.category === 'Run';
 
   const [selectedMetric, setSelectedMetric] = useState<StreamMetricKey>(() => {
     if (isBikeOrTurbo && streams?.watts?.data && streams.watts.data.length > 5) return 'watts';
-    if (streams?.velocity_smooth?.data && streams.velocity_smooth.data.length > 5) return 'velocity_smooth';
+    if (!isTurboTrainer && streams?.velocity_smooth?.data && streams.velocity_smooth.data.length > 5) return 'velocity_smooth';
     if (streams?.heartrate?.data && streams.heartrate.data.length > 5) return 'heartrate';
+    if (streams?.cadence?.data && streams.cadence.data.length > 5) return 'cadence';
     return 'heartrate';
   });
   const [axisMode, setAxisMode] = useState<'distance' | 'time'>('time');
@@ -67,8 +69,8 @@ export const StravaStreamPlot: React.FC<StravaStreamPlotProps> = ({
   // Available stream types strictly in user requested order:
   // 1. Power / Pace first
   // 2. Heart Rate
-  // 3. Speed (for Bike/Turbo where Power is primary and Speed is distinct)
-  // 4. Elevation (strictly excluded for Swim activities)
+  // 3. Speed (for outdoor Bike where Power is primary and Speed is distinct; excluded for Turbo Trainer)
+  // 4. Elevation (strictly excluded for Swim and Turbo Trainer activities)
   // 5. Cadence / Stroke (labelled "Stroke" for Swim)
   const availableMetrics = useMemo<MetricConfig[]>(() => {
     const list: MetricConfig[] = [];
@@ -108,8 +110,8 @@ export const StravaStreamPlot: React.FC<StravaStreamPlotProps> = ({
           return `${kph.toFixed(1)} kph`;
         },
       });
-    } else if (isBikeOrTurbo && streams?.velocity_smooth?.data && streams.velocity_smooth.data.length > 5 && (!streams?.watts?.data || streams.watts.data.length <= 5)) {
-      // Bike with no power meter -> Speed is primary
+    } else if (!isTurboTrainer && isBikeOrTurbo && streams?.velocity_smooth?.data && streams.velocity_smooth.data.length > 5 && (!streams?.watts?.data || streams.watts.data.length <= 5)) {
+      // Outdoor Bike with no power meter -> Speed is primary
       list.push({
         key: 'velocity_smooth',
         label: 'Speed',
@@ -139,8 +141,8 @@ export const StravaStreamPlot: React.FC<StravaStreamPlotProps> = ({
       });
     }
 
-    // 3. Speed Third (for Bike when Power was already added first)
-    if (isBikeOrTurbo && streams?.watts?.data && streams.watts.data.length > 5 && streams?.velocity_smooth?.data && streams.velocity_smooth.data.length > 5) {
+    // 3. Speed Third (for outdoor Bike when Power was already added first; excluded for Turbo Trainer)
+    if (!isTurboTrainer && isBikeOrTurbo && streams?.watts?.data && streams.watts.data.length > 5 && streams?.velocity_smooth?.data && streams.velocity_smooth.data.length > 5) {
       list.push({
         key: 'velocity_smooth',
         label: 'Speed',
@@ -156,8 +158,8 @@ export const StravaStreamPlot: React.FC<StravaStreamPlotProps> = ({
       });
     }
 
-    // 4. Elevation Fourth (strictly excluded for Swim activities!)
-    if (!isSwim && streams?.altitude?.data && streams.altitude.data.length > 5) {
+    // 4. Elevation Fourth (strictly excluded for Swim and Turbo Trainer activities!)
+    if (!isSwim && !isTurboTrainer && streams?.altitude?.data && streams.altitude.data.length > 5) {
       list.push({
         key: 'altitude',
         label: 'Elevation',
@@ -187,7 +189,7 @@ export const StravaStreamPlot: React.FC<StravaStreamPlotProps> = ({
     }
 
     return list;
-  }, [streams, isBikeOrTurbo, isSwim, isRun]);
+  }, [streams, isTurboTrainer, isBikeOrTurbo, isSwim, isRun]);
 
   // Ensure current selected metric is valid and default to the first available metric
   const initialMetricSetRef = useRef(false);
@@ -239,7 +241,7 @@ export const StravaStreamPlot: React.FC<StravaStreamPlotProps> = ({
 
     for (let i = 0; i < rawValues.length; i += step) {
       let val = typeof rawValues[i] === 'number' ? rawValues[i] : 0;
-      if (activeConfig.key === 'cadence' && isRun) {
+      if (activeConfig.key === 'cadence' && isRun && val > 0 && val < 110) {
         val = val * 2; // Strava reports single-leg revolutions (rpm); double for strides/steps per minute (spm)
       }
       const t = timeData[i] ?? (i > 0 ? (timeData[timeData.length - 1] / rawValues.length) * i : 0);
@@ -718,12 +720,15 @@ export const StravaStreamPlot: React.FC<StravaStreamPlotProps> = ({
                   {runDetails.avgCadence} spm
                 </div>
               )}
-              {runDetails.gradeAdjustedPaceFormatted && (
-                <div className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-[10px] font-mono text-emerald-400 flex items-center gap-1" title="Grade Adjusted Pace">
-                  <TrendingUp className="w-3 h-3 text-emerald-400 inline" />
-                  <span>GAP {runDetails.gradeAdjustedPaceFormatted}</span>
-                </div>
-              )}
+              {classification.subType !== 'Treadmill Run' &&
+                !Boolean(activity.trainer) &&
+                !/treadmill|indoor run/i.test(activity.name || '') &&
+                runDetails.gradeAdjustedPaceFormatted && (
+                  <div className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-800 text-[10px] font-mono text-emerald-400 flex items-center gap-1" title="Grade Adjusted Pace">
+                    <TrendingUp className="w-3 h-3 text-emerald-400 inline" />
+                    <span>GAP {runDetails.gradeAdjustedPaceFormatted}</span>
+                  </div>
+                )}
             </div>
           )}
         </div>
@@ -952,9 +957,9 @@ export const StravaStreamPlot: React.FC<StravaStreamPlotProps> = ({
         {/* Selected or Hover Floating Details Card (White background & grey border) */}
         {activeInspectPoint && (
           <div
-            className="absolute top-2 pointer-events-none transform -translate-x-1/2 border border-slate-300 rounded-xl px-3 py-1.5 shadow-xl bg-white/95 text-slate-900 z-10 flex items-center gap-3 backdrop-blur-md"
+            className="absolute top-2 pointer-events-none transform -translate-x-1/2 border border-slate-300 rounded-xl px-2.5 py-1.5 shadow-xl bg-white/95 text-slate-900 z-10 flex items-center gap-2 backdrop-blur-md whitespace-nowrap max-w-[86%]"
             style={{
-              left: `${Math.max(12, Math.min(88, (activeInspectPoint.x / width) * 100))}%`,
+              left: `${Math.max(24, Math.min(76, (activeInspectPoint.x / width) * 100))}%`,
             }}
           >
             <div className="flex flex-col">

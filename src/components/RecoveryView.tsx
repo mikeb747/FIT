@@ -24,6 +24,8 @@ import {
   RotateCw,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
   Wind,
   ExternalLink,
   Loader2,
@@ -94,6 +96,7 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
   const [isCsvModalOpen, setIsCsvModalOpen] = useState(false);
   const [isGarminModalOpen, setIsGarminModalOpen] = useState(false);
   const [hoveredDataIndex, setHoveredDataIndex] = useState<number | null>(null);
+  const [isHealthInsightsExpanded, setIsHealthInsightsExpanded] = useState(false);
 
   const isLight = theme === 'light';
   const baselineRhr = athleteProfile.restingHeartRate || 41;
@@ -452,21 +455,25 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
   // Google Sheets manual sync state
   const [isSyncingSheets, setIsSyncingSheets] = useState(false);
   const [sheetSyncFeedback, setSheetSyncFeedback] = useState<string | null>(null);
+  const [sheetSyncError, setSheetSyncError] = useState<string | null>(null);
 
   const handleManualSyncGoogleSheets = async () => {
     if (!sortedLogs || sortedLogs.length === 0) return;
     setIsSyncingSheets(true);
     setSheetSyncFeedback(null);
+    setSheetSyncError(null);
     try {
       const result = await batchUploadHealthDataToGoogleSheet(sortedLogs, undefined, athleteProfile);
       if (result.success) {
         setSheetSyncFeedback(`Backed up ${result.appendedCount + result.updatedCount} days!`);
         setTimeout(() => setSheetSyncFeedback(null), 3500);
       } else {
-        alert(result.error || 'Failed to sync to Google Sheets');
+        setSheetSyncError(result.error || 'Failed to sync to Google Sheets');
+        setTimeout(() => setSheetSyncError(null), 5000);
       }
     } catch (err: any) {
-      alert(err.message || 'Error uploading to Google Sheets');
+      setSheetSyncError(err.message || 'Error uploading to Google Sheets');
+      setTimeout(() => setSheetSyncError(null), 5000);
     } finally {
       setIsSyncingSheets(false);
     }
@@ -563,8 +570,8 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
       },
     ];
 
-    // Older logs before page1Cutoff grouped by calendar month
-    const olderLogs = sortedLogs.filter((l) => l.date < page1Cutoff);
+    // All previous calendar months before startOfMonthStr show their full calendar month
+    const olderLogs = sortedLogs.filter((l) => l.date < startOfMonthStr);
     if (olderLogs.length > 0) {
       const monthMap = new Map<string, DailyRecoveryLog[]>();
       for (const log of olderLogs) {
@@ -663,7 +670,7 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
       {/* ========================================================= */}
       {/* 2. TODAY'S READINESS HERO & PILLARS */}
       {/* ========================================================= */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+      <div className={`grid grid-cols-1 lg:grid-cols-12 gap-5 ${isHealthInsightsExpanded ? 'items-start' : ''}`}>
         {/* Main Readiness Score Card (Daily Training Readiness) */}
         <div
           className={`lg:col-span-5 rounded-2xl p-5 flex flex-col justify-between relative overflow-hidden transition-colors border ${
@@ -695,8 +702,8 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
           </div>
 
           {/* Big Circular Dial & Number */}
-          <div className="my-5 flex items-center justify-center gap-6">
-            <div className="relative w-32 h-32 flex items-center justify-center">
+          <div className="my-5 flex items-center justify-center gap-4 sm:gap-6">
+            <div className="relative w-28 h-28 sm:w-32 sm:h-32 shrink-0 flex items-center justify-center">
               <svg className="w-full h-full -rotate-90" viewBox="0 0 100 100">
                 {/* Background Track */}
                 <circle
@@ -772,26 +779,143 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
             </div>
           </div>
 
-          {/* Actionable Training Prescription Banner */}
-          <div
-            className={`p-3 rounded-xl border text-xs leading-relaxed flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
-              isLight
-                ? 'bg-slate-50 border-slate-200 text-slate-700'
-                : 'bg-slate-950/60 border-slate-800/80 text-slate-300'
-            }`}
-          >
-            <span>{todayReadiness.trainingRecommendation}</span>
-            {!hasGarminData && (
-              <button
-                type="button"
-                onClick={() => setIsGarminModalOpen(true)}
-                className="shrink-0 px-3 py-1.5 rounded-lg text-xs font-bold bg-sky-500 hover:bg-sky-400 text-slate-950 flex items-center justify-center gap-1 cursor-pointer transition-colors shadow-xs"
-              >
-                <Zap className="w-3.5 h-3.5" />
-                <span>Connect Garmin</span>
-              </button>
-            )}
+          {/* Actionable Training Prescription Banner + Expand Garmin Health Insights Button */}
+          <div className="flex items-end gap-2">
+            <div
+              className={`flex-1 p-3 rounded-xl border text-xs leading-relaxed flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+                isLight
+                  ? 'bg-slate-50 border-slate-200 text-slate-700'
+                  : 'bg-slate-950/60 border-slate-800/80 text-slate-300'
+              }`}
+            >
+              <span>{todayReadiness.trainingRecommendation}</span>
+              {!hasGarminData && (
+                <button
+                  type="button"
+                  onClick={() => setIsGarminModalOpen(true)}
+                  className="shrink-0 px-3 py-1.5 rounded-lg text-xs font-bold bg-sky-500 hover:bg-sky-400 text-slate-950 flex items-center justify-center gap-1 cursor-pointer transition-colors shadow-xs"
+                >
+                  <Zap className="w-3.5 h-3.5" />
+                  <span>Connect Garmin</span>
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setIsHealthInsightsExpanded((prev) => !prev)}
+              title={isHealthInsightsExpanded ? 'Hide Garmin Health Insights' : 'Show Garmin Health Insights'}
+              aria-expanded={isHealthInsightsExpanded}
+              className={`shrink-0 w-7 h-7 rounded-lg border flex items-center justify-center transition-colors cursor-pointer ${
+                isLight
+                  ? isHealthInsightsExpanded
+                    ? 'bg-sky-50 border-sky-200 text-sky-600'
+                    : 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-500 hover:text-slate-700'
+                  : isHealthInsightsExpanded
+                  ? 'bg-sky-500/15 border-sky-500/30 text-sky-400'
+                  : 'bg-slate-950/60 hover:bg-slate-900 border-slate-800/80 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {isHealthInsightsExpanded ? (
+                <ChevronUp className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
+              )}
+            </button>
           </div>
+
+          {/* Collapsible Garmin Health Insights */}
+          {isHealthInsightsExpanded && (
+            <div
+              className={`mt-4 pt-4 border-t space-y-3 ${
+                isLight ? 'border-slate-200' : 'border-slate-800/80'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <div className="w-7 h-7 rounded-lg bg-sky-500/10 border border-sky-500/20 flex items-center justify-center text-sky-500 shrink-0">
+                  <Sparkles className="w-3.5 h-3.5" />
+                </div>
+                <div>
+                  <h3 className={`text-xs font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                    Garmin Health Insights
+                  </h3>
+                  <p className={`text-[11px] ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+                    Statistical patterns linking your overnight sleep architecture to resting HR and HRV
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5">
+                <div
+                  className={`p-3 rounded-xl border space-y-1 ${
+                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-950/60 border-slate-800/80'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span
+                      className={`text-xs font-semibold ${
+                        isLight ? 'text-slate-700' : 'text-slate-300'
+                      }`}
+                    >
+                      Sleep Duration vs Next-Day HRV
+                    </span>
+                    <span className="text-xs font-bold text-sky-500">
+                      r ={' '}
+                      {correlations.sleepVsHrvCorrelation > 0
+                        ? `+${correlations.sleepVsHrvCorrelation.toFixed(2)}`
+                        : correlations.sleepVsHrvCorrelation.toFixed(2)}
+                    </span>
+                  </div>
+                  <p className={`text-xs leading-relaxed ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
+                    Longer overnight sleep consistently expands your autonomic reserve and elevates HRV
+                    above baseline.
+                  </p>
+                </div>
+
+                <div
+                  className={`p-3 rounded-xl border space-y-1 ${
+                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-950/60 border-slate-800/80'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span
+                      className={`text-xs font-semibold ${
+                        isLight ? 'text-slate-700' : 'text-slate-300'
+                      }`}
+                    >
+                      Deep Sleep vs Morning RHR
+                    </span>
+                    <span className="text-xs font-bold text-indigo-500">
+                      r ={' '}
+                      {correlations.deepSleepVsRhrCorrelation > 0
+                        ? `+${correlations.deepSleepVsRhrCorrelation.toFixed(2)}`
+                        : correlations.deepSleepVsRhrCorrelation.toFixed(2)}
+                    </span>
+                  </div>
+                  <p className={`text-xs leading-relaxed ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
+                    Nights with 75+ minutes of Deep Sleep show lower next-morning resting HR, stabilizing
+                    tightly at your {baselineRhr} bpm baseline.
+                  </p>
+                </div>
+              </div>
+
+              {correlations.keyTakeaways.length > 0 && (
+                <div className="space-y-1.5 pt-0.5">
+                  {correlations.keyTakeaways.map((tip, idx) => (
+                    <div
+                      key={idx}
+                      className={`flex items-start gap-2 text-xs ${
+                        isLight ? 'text-slate-700' : 'text-slate-300'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+                      <span>{tip}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* 4 Diagnostic Health & Sleep Pillar Cards */}
@@ -1049,7 +1173,7 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                       title={`Awake: ${awakeMins}m`}
                     />
                   </div>
-                  <div className="flex items-center justify-between text-[10px] text-slate-400 mt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] text-slate-400 mt-1 tabular-nums">
                     <span className="text-indigo-500 font-bold">Deep {deepMins}m</span>
                     <span className="text-cyan-500 font-bold">REM {remMins}m</span>
                     <span className="text-slate-400">Light {lightMins}m</span>
@@ -1160,7 +1284,7 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
               }`}
             >
               <TrendingUp className="w-4 h-4 text-sky-500" />
-              Cross-Correlation &amp; Physiological Trends
+              Trends
             </h2>
             <p className={`text-xs ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
               Correlating sleep stages and volume with morning resting HR (baseline {baselineRhr} bpm)
@@ -1168,18 +1292,16 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
             </p>
           </div>
 
-          <div className="flex items-center gap-1.5 p-0.5 self-start sm:self-auto flex-wrap">
+          <div className="flex items-center p-0.5 rounded-lg bg-slate-950/40 border border-slate-800 text-[11px] font-bold self-start sm:self-auto">
             <button
               type="button"
               onClick={() => setSelectedChartMode('sleep_rhr')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+              className={`px-2 py-1 rounded-md whitespace-nowrap transition-colors cursor-pointer ${
                 selectedChartMode === 'sleep_rhr'
-                  ? isLight
-                    ? 'bg-white text-sky-600 shadow-xs border-2 border-slate-400'
-                    : 'bg-slate-800 text-sky-400 shadow-sm border-2 border-slate-500'
+                  ? 'bg-amber-500 text-slate-950 shadow-xs'
                   : isLight
-                  ? 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/70 border border-transparent'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 border border-transparent'
+                  ? 'text-slate-600 hover:text-slate-900'
+                  : 'text-slate-400 hover:text-white'
               }`}
             >
               Sleep &amp; Morning RHR
@@ -1187,32 +1309,15 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
             <button
               type="button"
               onClick={() => setSelectedChartMode('readiness_hrv')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+              className={`px-2 py-1 rounded-md whitespace-nowrap transition-colors cursor-pointer ${
                 selectedChartMode === 'readiness_hrv'
-                  ? isLight
-                    ? 'bg-white text-purple-600 shadow-xs border-2 border-slate-400'
-                    : 'bg-slate-800 text-purple-400 shadow-sm border-2 border-slate-500'
+                  ? 'bg-amber-500 text-slate-950 shadow-xs'
                   : isLight
-                  ? 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/70 border border-transparent'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 border border-transparent'
+                  ? 'text-slate-600 hover:text-slate-900'
+                  : 'text-slate-400 hover:text-white'
               }`}
             >
               Readiness &amp; HRV
-            </button>
-            <button
-              type="button"
-              onClick={() => setSelectedChartMode('training_stress')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                selectedChartMode === 'training_stress'
-                  ? isLight
-                    ? 'bg-white text-orange-600 shadow-xs border-2 border-slate-400'
-                    : 'bg-slate-800 text-orange-400 shadow-sm border-2 border-slate-500'
-                  : isLight
-                  ? 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/70 border border-transparent'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50 border border-transparent'
-              }`}
-            >
-              Training Load vs Recovery
             </button>
           </div>
         </div>
@@ -1237,8 +1342,8 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                 <span className="w-3 h-0.5 bg-rose-500 inline-block" />
                 <span>Morning RHR (bpm)</span>
               </div>
-              <div className="flex items-center gap-1.5 text-slate-400 text-[11px]">
-                <span className="w-3 h-0.5 border-t border-dashed border-slate-400 inline-block" />
+              <div className="flex items-center gap-1.5 text-rose-400 font-medium text-[11px]">
+                <span className="w-3.5 h-0.5 border-t-2 border-dashed border-rose-500 inline-block" />
                 <span>{baselineRhr} bpm Baseline</span>
               </div>
             </>
@@ -1462,34 +1567,7 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                     strokeWidth="1.5"
                   />
 
-                  {/* Baseline Reference Line (when mode is sleep_rhr) */}
-                  {selectedChartMode === 'sleep_rhr' && (() => {
-                    const bY = Math.max(chartTopY + 20, Math.min(chartBaseY - 20, chartBaseY - ((baselineRhr - 35) / 35) * (availablePlotHeight - 50)));
-                    return (
-                      <>
-                        <line
-                          x1="0"
-                          y1={bY}
-                          x2={totalChartWidth}
-                          y2={bY}
-                          stroke="#f43f5e"
-                          strokeWidth="1.5"
-                          strokeDasharray="5 5"
-                          opacity="0.8"
-                        />
-                        <text
-                          x={totalChartWidth - 12}
-                          y={bY - 6}
-                          textAnchor="end"
-                          fill="#f43f5e"
-                          fontSize="12"
-                          fontWeight="bold"
-                        >
-                          {baselineRhr} bpm Baseline
-                        </text>
-                      </>
-                    );
-                  })()}
+                  {/* Baseline Reference Line is rendered on top of sleep bars below for clean legibility */}
 
                   {/* Render Chart Mode 1: Sleep Stages Stacked Bars + Morning RHR Line */}
                   {selectedChartMode === 'sleep_rhr' && (
@@ -1526,6 +1604,7 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                             key={`bar-${idx}`}
                             onMouseEnter={() => setHoveredDataIndex(idx)}
                             onMouseLeave={() => setHoveredDataIndex(null)}
+                            onClick={() => setHoveredDataIndex((prev) => (prev === idx ? null : idx))}
                             className="cursor-pointer"
                           >
                             {/* Column Hover Background Highlight */}
@@ -1644,8 +1723,15 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                         );
                       })}
 
-                      {/* Resting HR Polyline across timeline */}
+                      {/* Baseline Reference Line + Resting HR Polyline across timeline */}
                       {(() => {
+                        const bY = Math.max(
+                          chartTopY + 20,
+                          Math.min(
+                            chartBaseY - 20,
+                            chartBaseY - ((baselineRhr - 35) / 35) * (availablePlotHeight - 50)
+                          )
+                        );
                         const validPoints = timelineDays
                           .map((item, idx) => {
                             const x = idx * DAY_COL_WIDTH + DAY_COL_WIDTH / 2;
@@ -1661,11 +1747,21 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
 
                         return (
                           <g>
+                            <line
+                              x1="0"
+                              y1={bY}
+                              x2={totalChartWidth}
+                              y2={bY}
+                              stroke="#f43f5e"
+                              strokeWidth="1.5"
+                              strokeDasharray="5 5"
+                              opacity="0.7"
+                            />
                             {polylineStr && (
                               <polyline
                                 fill="none"
                                 stroke="#f43f5e"
-                                strokeWidth="3"
+                                strokeWidth="2.5"
                                 strokeLinecap="round"
                                 strokeLinejoin="round"
                                 points={polylineStr}
@@ -1676,6 +1772,7 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                                 key={`rhr-pt-${pt.idx}`}
                                 onMouseEnter={() => setHoveredDataIndex(pt.idx)}
                                 onMouseLeave={() => setHoveredDataIndex(null)}
+                                onClick={() => setHoveredDataIndex((prev) => (prev === pt.idx ? null : pt.idx))}
                                 className="cursor-pointer"
                               >
                                 <circle
@@ -1689,7 +1786,11 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                                 <text
                                   x={pt.x}
                                   y={pt.y - 8}
-                                  fill="#f43f5e"
+                                  fill={isLight ? '#e11d48' : '#fb7185'}
+                                  stroke={isLight ? '#ffffff' : '#090a0f'}
+                                  strokeWidth="3.5"
+                                  strokeLinejoin="round"
+                                  style={{ paintOrder: 'stroke' }}
                                   fontSize="11"
                                   fontWeight="800"
                                   fontFamily="monospace"
@@ -1782,6 +1883,7 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                                   key={`read-pt-${idx}`}
                                   onMouseEnter={() => setHoveredDataIndex(idx)}
                                   onMouseLeave={() => setHoveredDataIndex(null)}
+                                  onClick={() => setHoveredDataIndex((prev) => (prev === idx ? null : idx))}
                                   className="cursor-pointer"
                                 >
                                   {safeScore > 0 && (
@@ -1886,6 +1988,7 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                                   key={idx}
                                   onMouseEnter={() => setHoveredDataIndex(idx)}
                                   onMouseLeave={() => setHoveredDataIndex(null)}
+                                  onClick={() => setHoveredDataIndex((prev) => (prev === idx ? null : idx))}
                                   className="cursor-pointer"
                                 >
                                   {safeTss > 0 ? (
@@ -2022,100 +2125,6 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
             );
           })()}
         </div>
-      </div>
-
-      {/* ========================================================= */}
-      {/* 4. CROSS-CORRELATION SCIENTIFIC INSIGHTS */}
-      {/* ========================================================= */}
-      <div
-        className={`border rounded-2xl p-5 space-y-3 transition-colors ${
-          isLight ? 'bg-white border-slate-200 shadow-xs' : 'bg-slate-900/60 border-slate-800'
-        }`}
-      >
-        <div className="flex items-center gap-2">
-          <div className="w-8 h-8 rounded-lg bg-sky-500/10 border border-sky-500/20 flex items-center justify-center text-sky-500">
-            <Sparkles className="w-4 h-4" />
-          </div>
-          <div>
-            <h3 className={`text-sm font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>
-              Garmin &amp; TrainingPeaks Cross-Correlation Insights
-            </h3>
-            <p className={`text-xs ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
-              Statistical patterns linking your overnight sleep architecture to resting HR and HRV
-            </p>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-          <div
-            className={`p-3 rounded-xl border space-y-1 ${
-              isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-950/60 border-slate-800/80'
-            }`}
-          >
-            <div className="flex items-center justify-between">
-              <span
-                className={`text-xs font-semibold ${
-                  isLight ? 'text-slate-700' : 'text-slate-300'
-                }`}
-              >
-                Sleep Duration vs Next-Day HRV
-              </span>
-              <span className="text-xs font-bold text-sky-500">
-                r ={' '}
-                {correlations.sleepVsHrvCorrelation > 0
-                  ? `+${correlations.sleepVsHrvCorrelation.toFixed(2)}`
-                  : correlations.sleepVsHrvCorrelation.toFixed(2)}
-              </span>
-            </div>
-            <p className={`text-xs leading-relaxed ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
-              Longer overnight sleep consistently expands your autonomic reserve and elevates HRV
-              above baseline.
-            </p>
-          </div>
-
-          <div
-            className={`p-3 rounded-xl border space-y-1 ${
-              isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-950/60 border-slate-800/80'
-            }`}
-          >
-            <div className="flex items-center justify-between">
-              <span
-                className={`text-xs font-semibold ${
-                  isLight ? 'text-slate-700' : 'text-slate-300'
-                }`}
-              >
-                Deep Sleep vs Morning RHR
-              </span>
-              <span className="text-xs font-bold text-indigo-500">
-                r ={' '}
-                {correlations.deepSleepVsRhrCorrelation > 0
-                  ? `+${correlations.deepSleepVsRhrCorrelation.toFixed(2)}`
-                  : correlations.deepSleepVsRhrCorrelation.toFixed(2)}
-              </span>
-            </div>
-            <p className={`text-xs leading-relaxed ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
-              Nights with 75+ minutes of Deep Sleep show lower next-morning resting HR, stabilizing
-              tightly at your {baselineRhr} bpm baseline.
-            </p>
-          </div>
-        </div>
-
-        {/* Dynamic takeaways */}
-        {correlations.keyTakeaways.length > 0 && (
-          <div className="space-y-1.5 pt-1">
-            {correlations.keyTakeaways.map((tip, idx) => (
-              <div
-                key={idx}
-                className={`flex items-start gap-2 text-xs ${
-                  isLight ? 'text-slate-700' : 'text-slate-300'
-                }`}
-              >
-                <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
-                <span>{tip}</span>
-              </div>
-            ))}
-          </div>
-        )}
       </div>
 
       {/* ========================================================= */}
@@ -2342,26 +2351,32 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
           </div>
         </div>
 
+        {sheetSyncError && (
+          <div className="mx-4 mt-3 px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-500 dark:text-rose-300 text-xs font-medium">
+            {sheetSyncError}
+          </div>
+        )}
+
         {/* History Table */}
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs border-collapse">
+          <table className="w-full text-left text-[11px] sm:text-xs border-collapse tabular-nums">
             <thead>
               <tr
                 className={`border-b uppercase tracking-wider text-[10px] ${
                   isLight ? 'bg-slate-50/80 border-slate-200 text-slate-500' : 'border-slate-800 text-slate-400'
                 }`}
               >
-                <th className="py-2.5 px-3">Date</th>
-                <th className="py-2.5 px-3">Readiness</th>
-                <th className="py-2.5 px-3">Morning RHR</th>
-                <th className="py-2.5 px-3">HRV</th>
-                <th className="py-2.5 px-3">Sleep</th>
-                <th className="py-2.5 px-3">Body Battery</th>
-                <th className="py-2.5 px-3">Stress</th>
-                <th className="py-2.5 px-3">Respiration</th>
-                <th className="py-2.5 px-3">SpO2</th>
-                <th className="py-2.5 px-3">Steps &amp; Cal</th>
-                <th className="py-2.5 px-3 text-right">Actions</th>
+                <th className="py-2 px-2 sm:py-2.5 sm:px-3">Date</th>
+                <th className="py-2 px-2 sm:py-2.5 sm:px-3">Readiness</th>
+                <th className="py-2 px-2 sm:py-2.5 sm:px-3">Morning RHR</th>
+                <th className="py-2 px-2 sm:py-2.5 sm:px-3">HRV</th>
+                <th className="py-2 px-2 sm:py-2.5 sm:px-3">Sleep</th>
+                <th className="py-2 px-2 sm:py-2.5 sm:px-3">Body Battery</th>
+                <th className="py-2 px-2 sm:py-2.5 sm:px-3">Stress</th>
+                <th className="py-2 px-2 sm:py-2.5 sm:px-3">Respiration</th>
+                <th className="py-2 px-2 sm:py-2.5 sm:px-3">SpO2</th>
+                <th className="py-2 px-2 sm:py-2.5 sm:px-3">Steps &amp; Cal</th>
+                <th className="py-2 px-2 sm:py-2.5 sm:px-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody
@@ -2401,7 +2416,7 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                     >
                       {/* Date */}
                       <td
-                        className={`py-2.5 px-3 font-semibold whitespace-nowrap ${
+                        className={`py-2 px-2 sm:py-2.5 sm:px-3 font-semibold whitespace-nowrap ${
                           isLight ? 'text-slate-800' : 'text-slate-200'
                         }`}
                       >
@@ -2409,7 +2424,7 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                       </td>
 
                       {/* Readiness */}
-                      <td className="py-2.5 px-3 whitespace-nowrap">
+                      <td className="py-2 px-2 sm:py-2.5 sm:px-3 whitespace-nowrap">
                         <span
                           className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${read.badgeBg} ${read.badgeText}`}
                         >
@@ -2418,7 +2433,7 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                       </td>
 
                       {/* RHR */}
-                      <td className="py-2.5 px-3 whitespace-nowrap">
+                      <td className="py-2 px-2 sm:py-2.5 sm:px-3 whitespace-nowrap">
                         <span
                           className={`font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}
                         >
@@ -2441,7 +2456,7 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
 
                       {/* HRV */}
                       <td
-                        className={`py-2.5 px-3 whitespace-nowrap font-semibold ${
+                        className={`py-2 px-2 sm:py-2.5 sm:px-3 whitespace-nowrap font-semibold ${
                           isLight ? 'text-purple-600' : 'text-purple-400'
                         }`}
                       >
@@ -2450,7 +2465,7 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
 
                       {/* Sleep */}
                       <td
-                        className={`py-2.5 px-3 whitespace-nowrap ${
+                        className={`py-2 px-2 sm:py-2.5 sm:px-3 whitespace-nowrap ${
                           isLight ? 'text-slate-700' : 'text-slate-300'
                         }`}
                       >
@@ -2463,10 +2478,16 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                       </td>
 
                       {/* Body Battery */}
-                      <td className="py-2.5 px-3 whitespace-nowrap">
+                      <td className="py-2 px-2 sm:py-2.5 sm:px-3 whitespace-nowrap">
                         {log.bodyBattery !== undefined && log.bodyBattery > 0 ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-sky-500/15 text-sky-400 border border-sky-500/30">
-                            <Zap className="w-3 h-3 text-sky-400" />
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold border ${
+                              isLight
+                                ? 'bg-sky-50 text-sky-700 border-sky-200'
+                                : 'bg-sky-500/15 text-sky-400 border-sky-500/30'
+                            }`}
+                          >
+                            <Zap className={`w-3 h-3 ${isLight ? 'text-sky-600' : 'text-sky-400'}`} />
                             <span>{log.bodyBattery}</span>
                           </span>
                         ) : (
@@ -2475,16 +2496,24 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                       </td>
 
                       {/* Stress */}
-                      <td className="py-2.5 px-3 whitespace-nowrap">
+                      <td className="py-2 px-2 sm:py-2.5 sm:px-3 whitespace-nowrap">
                         {log.stress !== undefined && log.stress > 0 ? (
                           <span
                             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold border ${
                               log.stress <= 25
-                                ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                                ? isLight
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
                                 : log.stress <= 50
-                                ? 'bg-sky-500/15 text-sky-400 border-sky-500/30'
+                                ? isLight
+                                  ? 'bg-sky-50 text-sky-700 border-sky-200'
+                                  : 'bg-sky-500/15 text-sky-400 border-sky-500/30'
                                 : log.stress <= 75
-                                ? 'bg-amber-500/15 text-amber-400 border-amber-500/30'
+                                ? isLight
+                                  ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                  : 'bg-amber-500/15 text-amber-400 border-amber-500/30'
+                                : isLight
+                                ? 'bg-rose-50 text-rose-700 border-rose-200'
                                 : 'bg-rose-500/15 text-rose-400 border-rose-500/30'
                             }`}
                           >
@@ -2497,10 +2526,14 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                       </td>
 
                       {/* Respiration */}
-                      <td className="py-2.5 px-3 whitespace-nowrap">
+                      <td className="py-2 px-2 sm:py-2.5 sm:px-3 whitespace-nowrap">
                         {log.respiration !== undefined && log.respiration > 0 ? (
-                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-400">
-                            <Wind className="w-3 h-3 text-teal-400" />
+                          <span
+                            className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
+                              isLight ? 'text-teal-700' : 'text-teal-400'
+                            }`}
+                          >
+                            <Wind className={`w-3 h-3 ${isLight ? 'text-teal-600' : 'text-teal-400'}`} />
                             <span>{log.respiration} brpm</span>
                           </span>
                         ) : (
@@ -2509,9 +2542,13 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                       </td>
 
                       {/* Pulse Ox */}
-                      <td className="py-2.5 px-3 whitespace-nowrap">
+                      <td className="py-2 px-2 sm:py-2.5 sm:px-3 whitespace-nowrap">
                         {log.pulseOx !== undefined && log.pulseOx > 0 ? (
-                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-400">
+                          <span
+                            className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
+                              isLight ? 'text-cyan-700' : 'text-cyan-400'
+                            }`}
+                          >
                             <span>{log.pulseOx}%</span>
                           </span>
                         ) : (
@@ -2520,15 +2557,23 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                       </td>
 
                       {/* Steps & Calories */}
-                      <td className="py-2.5 px-3 whitespace-nowrap">
+                      <td className="py-2 px-2 sm:py-2.5 sm:px-3 whitespace-nowrap">
                         <div className="flex flex-col text-[10px] leading-tight">
                           {log.steps !== undefined && log.steps > 0 && (
-                            <span className="font-mono text-slate-300 font-medium">
+                            <span
+                              className={`font-mono font-medium ${
+                                isLight ? 'text-slate-700' : 'text-slate-300'
+                              }`}
+                            >
                               {log.steps.toLocaleString()} steps
                             </span>
                           )}
                           {log.calories !== undefined && log.calories > 0 && (
-                            <span className="font-mono text-amber-400/90">
+                            <span
+                              className={`font-mono font-semibold ${
+                                isLight ? 'text-amber-600' : 'text-amber-400/90'
+                              }`}
+                            >
                               {Math.round(log.calories)} kcal
                             </span>
                           )}
@@ -2537,7 +2582,7 @@ export const RecoveryView: React.FC<RecoveryViewProps> = ({
                       </td>
 
                       {/* Actions */}
-                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                      <td className="py-2 px-2 sm:py-2.5 sm:px-3 text-right whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => {

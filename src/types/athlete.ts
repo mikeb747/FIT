@@ -4,6 +4,8 @@
  * Heart Rate / Power / Pace Zones, and Performance Analysis.
  */
 
+export type CurrentCyclePhase = 'deload' | 'build_1' | 'build_2' | 'build_3' | 'taper';
+
 export interface AthleteProfile {
   // General Physiology
   age: number; // in years (e.g. 35)
@@ -18,6 +20,7 @@ export interface AthleteProfile {
   // 3weeks: Easy week every 3 weeks (2 progressive + 1 easy)
   // 4weeks: 3 progressive weeks and 1 easier week
   periodization: '0' | '3weeks' | '4weeks';
+  currentCyclePhase?: CurrentCyclePhase;
 
   // Running Thresholds
   thresholdHeartRateRun: number; // bpm (Lactate Threshold Heart Rate, e.g. 168)
@@ -33,8 +36,8 @@ export interface AthleteProfile {
   // Swimming Thresholds & Time Trial Benchmarks
   swim100mTimeSec: number; // seconds for 100m all-out test (1:24 = 84)
   swim400mTimeSec: number; // seconds for 400m all-out test (5:55 = 355)
-  swimPoolPace100mSec: number; // seconds per 100m for pool swimming (1:30/100m = 90)
-  swimOpenWaterPace100mSec: number; // seconds per 100m for open water swimming (1:38/100m = 98)
+  swimPoolPace100mSec: number; // Regular (Pool) CSS in seconds per 100m for pool swim sTSS & pool triathlons (1:36/100m = 96)
+  swimOpenWaterPace100mSec: number; // Open Water CSS (OW CSS) in seconds per 100m for open water swim sTSS & OW races (1:45/100m = 105)
   swimTssMode?: 'sTSS' | 'hrTSS' | 'auto'; // Swimming TSS Calculation model (default 'sTSS')
   thresholdHeartRateSwim?: number; // bpm (Swim LTHR, typically 10-14 bpm lower than Run LTHR)
   preferredSwimProtocol?: 'usms' | 'btf' | 'friel' | 'custom'; // Swim zone standard protocol
@@ -204,9 +207,9 @@ export const DEFAULT_ATHLETE_PROFILE: AthleteProfile = {
   bikeCrankLengths: {},
 
   swim100mTimeSec: 84, // 1:24
-  swim400mTimeSec: 355, // 5:55
-  swimPoolPace100mSec: 90, // 1:30 / 100m
-  swimOpenWaterPace100mSec: 98, // 1:38 / 100m
+  swim400mTimeSec: 372, // 6:12
+  swimPoolPace100mSec: 96, // 1:36 / 100m Regular (Pool) CSS (300m / (372s - 84s))
+  swimOpenWaterPace100mSec: 105, // 1:45 / 100m Open Water CSS (OW CSS)
   swimTssMode: 'sTSS',
   thresholdHeartRateSwim: 156, // bpm (typically 10-14 bpm lower than Run LTHR)
   preferredSwimProtocol: 'btf',
@@ -628,15 +631,15 @@ export function getAthletePaceZones(profile: AthleteProfile, isTreadmill = false
  */
 export function getAthleteSwimPaceZones(profile: AthleteProfile): PaceZone[] {
   let cssSec = 90;
-  if (
+  if (profile.swimPoolPace100mSec && profile.swimPoolPace100mSec > 0) {
+    cssSec = profile.swimPoolPace100mSec;
+  } else if (
     profile.swim100mTimeSec &&
     profile.swim400mTimeSec &&
     profile.swim400mTimeSec > profile.swim100mTimeSec
   ) {
     const cssResult = calculateCss(profile.swim100mTimeSec, profile.swim400mTimeSec);
     cssSec = cssResult.cssPace100mSec;
-  } else if (profile.swimPoolPace100mSec) {
-    cssSec = profile.swimPoolPace100mSec;
   }
 
   // Contiguous pace boundaries anchored on Critical Swim Speed (no gaps, no overlaps):

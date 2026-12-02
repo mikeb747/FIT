@@ -38,9 +38,31 @@ import {
   RefreshCw,
   Gauge,
   BookOpen,
+  Copy,
+  Download,
+  Upload,
 } from 'lucide-react';
-import { batchBackupActivitiesToGoogleSheet, getCachedSpreadsheetId } from '../utils/googleSheets';
-import { getGoogleAccessToken, signInWithGoogle, initGoogleAuth } from '../utils/googleAuth';
+import {
+  batchBackupActivitiesToGoogleSheet,
+  restoreWorkoutsFromGoogleSheet,
+  restoreWorkoutsFromCsvText,
+  getCachedSpreadsheetId,
+  setCustomSpreadsheetId,
+} from '../utils/googleSheets';
+import {
+  getGoogleAccessToken,
+  ensureGoogleAccessToken,
+  initGoogleAuth,
+  getGoogleSheetsBridgeUrl,
+  saveGoogleSheetsBridgeUrl,
+  getGoogleOAuthCredentials,
+  saveGoogleOAuthCredentials,
+  getGoogleConnectionMode,
+  getSavedGoogleUserEmail,
+  refreshGoogleTokenSilently,
+  getGoogleAppsScriptBridgeTemplate,
+  signOutGoogle,
+} from '../utils/googleAuth';
 import type {
   AthleteProfile,
   AthleteInjury,
@@ -66,7 +88,8 @@ import { SwimHeartRateProtocolsModal, SwimProtocolId } from './SwimHeartRateProt
 import type { TrainingGoal } from '../types/goals';
 import { loadAthleteGoals, saveAthleteGoals } from '../utils/goalsStorage';
 import { GoalsTab } from './GoalsTab';
-import type { StravaActivity } from '../utils/stravaActivities';
+import type { StravaActivity, StravaActivityDetailsRecord } from '../utils/stravaActivities';
+import type { DailyRecoveryLog } from '../types/recovery';
 import { classifyActivity } from '../utils/stravaActivities';
 import { StravaIcon } from './StravaIcon';
 import { getCachedBikeNames, setCachedBikeName, resolveMissingBikeNames } from '../utils/stravaGear';
@@ -84,6 +107,8 @@ import {
   type GarminApiRequestTypes,
   GarminTriangleIcon,
 } from '../utils/garminConfig';
+
+import { CloudVaultSection } from './CloudVaultSection';
 
 export type AppTheme = 'dark' | 'light';
 export type DisplayDensity = number | 'standard' | 'compact' | 'comfortable';
@@ -107,6 +132,7 @@ interface AthleteProfileModalProps {
   onSaveGoals?: (goals: TrainingGoal[]) => void;
   initialTab?: ProfileTab;
   stravaActivities?: StravaActivity[];
+  stravaActivityDetails?: Record<string, StravaActivityDetailsRecord>;
 
   // Settings tab props
   theme?: AppTheme;
@@ -130,8 +156,13 @@ interface AthleteProfileModalProps {
   onOpenGarminSync?: () => void;
   onDisconnectGarmin?: () => void;
 
-  // Auto-rename sync update callback
+  // Auto-rename sync & backup restore callbacks
   onActivitiesUpdated?: (activities: StravaActivity[]) => void;
+  onActivitiesRestored?: (
+    activities: StravaActivity[],
+    detailsMap: Record<string, StravaActivityDetailsRecord>,
+    healthLogs?: DailyRecoveryLog[]
+  ) => void;
 
   // AI Studio Sandbox Demo Mode
   isAIStudioEnv?: boolean;
@@ -210,6 +241,321 @@ function updateLinkedPaceZones<T extends { zone: number; minPaceStr: string; max
   return next as T[];
 }
 
+interface MinSecBoxInputProps {
+  valueStr: string;
+  defaultSec?: number;
+  onChange: (newMinSecStr: string) => void;
+  unitSuffix?: string;
+  theme?: AppTheme;
+  accentColor?: 'sky' | 'rose' | 'amber';
+  size?: 'lg' | 'sm';
+  ariaLabelPrefix?: string;
+}
+
+const parseTypedDigits = (rawInput: string, maxVal: number): string => {
+  const digits = rawInput.replace(/[^0-9]/g, '');
+  if (digits.length <= 2) return digits;
+  if (digits.startsWith('0')) {
+    const stripped = digits.slice(1, 3);
+    return parseInt(stripped, 10) > maxVal ? digits.slice(-1) : stripped;
+  }
+  const tail2 = digits.slice(-2);
+  return parseInt(tail2, 10) > maxVal ? digits.slice(-1) : tail2;
+};
+
+const MinSecBoxInput: React.FC<MinSecBoxInputProps> = ({
+  valueStr,
+  defaultSec = 90,
+  onChange,
+  unitSuffix,
+  theme = 'dark',
+  accentColor = 'sky',
+  size = 'lg',
+  ariaLabelPrefix = 'Time',
+}) => {
+  const totalSec = parseMinSecToSeconds(valueStr, defaultSec);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+
+  const [minDraft, setMinDraft] = useState<string | null>(null);
+  const [secDraft, setSecDraft] = useState<string | null>(null);
+  const justFocusedMinRef = useRef(false);
+  const justFocusedSecRef = useRef(false);
+
+  const isLight = theme === 'light';
+  const focusBorder =
+    accentColor === 'rose'
+      ? 'focus:border-rose-400'
+      : accentColor === 'amber'
+      ? 'focus:border-amber-400'
+      : 'focus:border-sky-400';
+
+  const commitMinSec = (newMin: number, newSec: number) => {
+    const clampedMin = Math.max(0, Math.min(99, Math.round(newMin) || 0));
+    const clampedSec = Math.max(0, Math.min(59, Math.round(newSec) || 0));
+    onChange(`${clampedMin}:${String(clampedSec).padStart(2, '0')}`);
+  };
+
+  if (size === 'sm') {
+    const smBoxClass = `w-9 h-7 rounded-lg font-mono text-xs font-bold text-center focus:outline-none border transition-colors ${focusBorder} ${
+      isLight
+        ? 'bg-slate-100 border-slate-300 text-slate-900 focus:bg-white'
+        : 'bg-slate-950 border-slate-700 text-white'
+    }`;
+    return (
+      <div className="inline-flex items-center gap-0.5 font-mono">
+        <input
+          type="text"
+          inputMode="numeric"
+          pattern="[0-9]*"
+          aria-label={`${ariaLabelPrefix} Minutes`}
+          value={minDraft !== null ? minDraft : String(mins).padStart(2, '0')}
+          onFocus={(e) => {
+            justFocusedMinRef.current = true;
+            setMinDraft(String(mins).padStart(2, '0'));
+            e.currentTarget.select();
+          }}
+          onMouseUp={(e) => {
+            if (justFocusedMinRef.current) {
+              e.preventDefault();
+              justFocusedMinRef.current = false;
+            }
+          }}
+          onChange={(e) => {
+            const raw = parseTypedDigits(e.target.value, 99);
+            setMinDraft(raw);
+            const nextMin = raw === '' ? 0 : parseInt(raw, 10) || 0;
+            commitMinSec(nextMin, secs);
+          }}
+          onBlur={() => {
+            if (minDraft !== null) {
+              const parsedMin = minDraft === '' ? 0 : parseInt(minDraft, 10) || 0;
+              setMinDraft(null);
+              if (parsedMin !== mins) {
+                commitMinSec(parsedMin, secs);
+              }
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              const nextM = Math.min(99, mins + 1);
+              setMinDraft(String(nextM).padStart(2, '0'));
+              commitMinSec(nextM, secs);
+            } else if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              const nextM = Math.max(0, mins - 1);
+              setMinDraft(String(nextM).padStart(2, '0'));
+              commitMinSec(nextM, secs);
+            } else if (e.key === 'Enter') {
+              e.currentTarget.blur();
+            }
+          }}
+          className={smBoxClass}
+        />
+        <span className={`text-xs font-black px-0.5 ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
+          :
+        </span>
+        <input
+          type="text"
+          inputMode="numeric"
+          pattern="[0-9]*"
+          aria-label={`${ariaLabelPrefix} Seconds`}
+          value={secDraft !== null ? secDraft : String(secs).padStart(2, '0')}
+          onFocus={(e) => {
+            justFocusedSecRef.current = true;
+            setSecDraft(String(secs).padStart(2, '0'));
+            e.currentTarget.select();
+          }}
+          onMouseUp={(e) => {
+            if (justFocusedSecRef.current) {
+              e.preventDefault();
+              justFocusedSecRef.current = false;
+            }
+          }}
+          onChange={(e) => {
+            const raw = parseTypedDigits(e.target.value, 59);
+            setSecDraft(raw);
+            const nextSec = raw === '' ? 0 : Math.min(59, parseInt(raw, 10) || 0);
+            commitMinSec(mins, nextSec);
+          }}
+          onBlur={() => {
+            if (secDraft !== null) {
+              const parsedSec = secDraft === '' ? 0 : Math.min(59, parseInt(secDraft, 10) || 0);
+              setSecDraft(null);
+              if (parsedSec !== secs) {
+                commitMinSec(mins, parsedSec);
+              }
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              const nextTotal = Math.min(99 * 60 + 59, totalSec + 1);
+              const nextM = Math.floor(nextTotal / 60);
+              const nextS = nextTotal % 60;
+              setSecDraft(String(nextS).padStart(2, '0'));
+              commitMinSec(nextM, nextS);
+            } else if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              const nextTotal = Math.max(1, totalSec - 1);
+              const nextM = Math.floor(nextTotal / 60);
+              const nextS = nextTotal % 60;
+              setSecDraft(String(nextS).padStart(2, '0'));
+              commitMinSec(nextM, nextS);
+            } else if (e.key === 'Enter') {
+              e.currentTarget.blur();
+            }
+          }}
+          className={smBoxClass}
+        />
+      </div>
+    );
+  }
+
+  const lgBoxClass = `w-16 sm:w-[74px] h-13 sm:h-[58px] rounded-2xl font-mono text-xl sm:text-2xl font-bold text-center tracking-tight focus:outline-none border transition-all ${focusBorder} ${
+    isLight
+      ? 'bg-slate-100/90 border-slate-200/90 text-slate-900 focus:bg-white shadow-2xs'
+      : 'bg-slate-900 border-slate-800 text-white focus:bg-slate-900'
+  }`;
+
+  return (
+    <div className="flex items-center gap-2 sm:gap-2.5 pt-0.5">
+      <div className="flex flex-col items-center gap-1">
+        <input
+          type="text"
+          inputMode="numeric"
+          pattern="[0-9]*"
+          aria-label={`${ariaLabelPrefix} Minutes`}
+          value={minDraft !== null ? minDraft : String(mins).padStart(2, '0')}
+          onFocus={(e) => {
+            justFocusedMinRef.current = true;
+            setMinDraft(String(mins).padStart(2, '0'));
+            e.currentTarget.select();
+          }}
+          onMouseUp={(e) => {
+            if (justFocusedMinRef.current) {
+              e.preventDefault();
+              justFocusedMinRef.current = false;
+            }
+          }}
+          onChange={(e) => {
+            const raw = parseTypedDigits(e.target.value, 99);
+            setMinDraft(raw);
+            const nextMin = raw === '' ? 0 : parseInt(raw, 10) || 0;
+            commitMinSec(nextMin, secs);
+          }}
+          onBlur={() => {
+            if (minDraft !== null) {
+              const parsedMin = minDraft === '' ? 0 : parseInt(minDraft, 10) || 0;
+              setMinDraft(null);
+              if (parsedMin !== mins) {
+                commitMinSec(parsedMin, secs);
+              }
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              const nextM = Math.min(99, mins + 1);
+              setMinDraft(String(nextM).padStart(2, '0'));
+              commitMinSec(nextM, secs);
+            } else if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              const nextM = Math.max(0, mins - 1);
+              setMinDraft(String(nextM).padStart(2, '0'));
+              commitMinSec(nextM, secs);
+            } else if (e.key === 'Enter') {
+              e.currentTarget.blur();
+            }
+          }}
+          className={lgBoxClass}
+        />
+        <span className={`text-[10px] sm:text-[11px] font-medium ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+          Minute
+        </span>
+      </div>
+
+      <span
+        className={`text-xl sm:text-2xl font-black pb-5 select-none ${
+          isLight ? 'text-slate-800' : 'text-slate-200'
+        }`}
+      >
+        :
+      </span>
+
+      <div className="flex flex-col items-center gap-1">
+        <input
+          type="text"
+          inputMode="numeric"
+          pattern="[0-9]*"
+          aria-label={`${ariaLabelPrefix} Seconds`}
+          value={secDraft !== null ? secDraft : String(secs).padStart(2, '0')}
+          onFocus={(e) => {
+            justFocusedSecRef.current = true;
+            setSecDraft(String(secs).padStart(2, '0'));
+            e.currentTarget.select();
+          }}
+          onMouseUp={(e) => {
+            if (justFocusedSecRef.current) {
+              e.preventDefault();
+              justFocusedSecRef.current = false;
+            }
+          }}
+          onChange={(e) => {
+            const raw = parseTypedDigits(e.target.value, 59);
+            setSecDraft(raw);
+            const nextSec = raw === '' ? 0 : Math.min(59, parseInt(raw, 10) || 0);
+            commitMinSec(mins, nextSec);
+          }}
+          onBlur={() => {
+            if (secDraft !== null) {
+              const parsedSec = secDraft === '' ? 0 : Math.min(59, parseInt(secDraft, 10) || 0);
+              setSecDraft(null);
+              if (parsedSec !== secs) {
+                commitMinSec(mins, parsedSec);
+              }
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              const nextTotal = Math.min(99 * 60 + 59, totalSec + 1);
+              const nextM = Math.floor(nextTotal / 60);
+              const nextS = nextTotal % 60;
+              setSecDraft(String(nextS).padStart(2, '0'));
+              commitMinSec(nextM, nextS);
+            } else if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              const nextTotal = Math.max(1, totalSec - 1);
+              const nextM = Math.floor(nextTotal / 60);
+              const nextS = nextTotal % 60;
+              setSecDraft(String(nextS).padStart(2, '0'));
+              commitMinSec(nextM, nextS);
+            } else if (e.key === 'Enter') {
+              e.currentTarget.blur();
+            }
+          }}
+          className={lgBoxClass}
+        />
+        <span className={`text-[10px] sm:text-[11px] font-medium ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+          Second
+        </span>
+      </div>
+
+      {unitSuffix && (
+        <span
+          className={`text-xs sm:text-sm font-semibold pb-5 pl-0.5 whitespace-nowrap ${
+            isLight ? 'text-slate-600' : 'text-slate-400'
+          }`}
+        >
+          {unitSuffix}
+        </span>
+      )}
+    </div>
+  );
+};
+
 export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
   isOpen,
   onClose,
@@ -220,6 +566,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
   onSaveGoals,
   initialTab,
   stravaActivities,
+  stravaActivityDetails,
   theme = 'dark',
   onThemeChanged,
   displayDensity = 'standard',
@@ -237,6 +584,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
   onOpenGarminSync,
   onDisconnectGarmin,
   onActivitiesUpdated,
+  onActivitiesRestored,
   isAIStudioEnv = false,
   isDemoActive = false,
   onLoadDemoData,
@@ -257,24 +605,86 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
   const [isEditingBrand, setIsEditingBrand] = useState(false);
   const [brandSavedFeedback, setBrandSavedFeedback] = useState(false);
 
-  // Google Sheets Backup state inside Settings
+  // Google Sheets Backup & Permanent Auth state inside Settings
   const [isBackingUpSheets, setIsBackingUpSheets] = useState(false);
   const [backupFeedback, setBackupFeedback] = useState<string | null>(null);
   const [backupProgressMsg, setBackupProgressMsg] = useState<string | null>(null);
+  const [isRestoringSheets, setIsRestoringSheets] = useState(false);
+  const [isImportingCsv, setIsImportingCsv] = useState(false);
+  const [restoreProgressMsg, setRestoreProgressMsg] = useState<string | null>(null);
+  const [restoreFeedback, setRestoreFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const backupCsvInputRef = useRef<HTMLInputElement>(null);
+  const [showSheetsAuthSetup, setShowSheetsAuthSetup] = useState(false);
+  const [sheetsSetupTab, setSheetsSetupTab] = useState<'bridge' | 'oauth' | 'branding'>('bridge');
+  const [sheetsBridgeUrl, setSheetsBridgeUrl] = useState(() => getGoogleSheetsBridgeUrl());
+  const [customSheetIdInput, setCustomSheetIdInput] = useState(() => getCachedSpreadsheetId() || '');
+  const [googleOAuthClientId, setGoogleOAuthClientId] = useState(() => getGoogleOAuthCredentials().clientId);
+  const [googleOAuthClientSecret, setGoogleOAuthClientSecret] = useState(() => getGoogleOAuthCredentials().clientSecret);
+  const [googleOAuthRefreshToken, setGoogleOAuthRefreshToken] = useState(() => getGoogleOAuthCredentials().refreshToken);
+  const [copiedBridgeScript, setCopiedBridgeScript] = useState(false);
+  const [isTestingSheetsAuth, setIsTestingSheetsAuth] = useState(false);
+  const [sheetsAuthStatusMsg, setSheetsAuthStatusMsg] = useState<string | null>(null);
+  const [sheetsConnectionMode, setSheetsConnectionMode] = useState(() => getGoogleConnectionMode());
+  const [sheetsUserEmail, setSheetsUserEmail] = useState(() => getSavedGoogleUserEmail());
+
+  const handleCopyBridgeScript = () => {
+    try {
+      navigator.clipboard.writeText(getGoogleAppsScriptBridgeTemplate());
+      setCopiedBridgeScript(true);
+      setTimeout(() => setCopiedBridgeScript(false), 3000);
+    } catch {}
+  };
+
+  const handleSaveAndTestPermanentSheetsAuth = async () => {
+    setIsTestingSheetsAuth(true);
+    setSheetsAuthStatusMsg(null);
+    try {
+      saveGoogleSheetsBridgeUrl(sheetsBridgeUrl);
+      saveGoogleOAuthCredentials({
+        clientId: googleOAuthClientId,
+        clientSecret: googleOAuthClientSecret,
+        refreshToken: googleOAuthRefreshToken,
+      });
+      if (customSheetIdInput.trim()) {
+        setCustomSpreadsheetId(customSheetIdInput.trim());
+      }
+      const token = await refreshGoogleTokenSilently();
+      setSheetsConnectionMode(getGoogleConnectionMode());
+      setSheetsUserEmail(getSavedGoogleUserEmail());
+      const latestSheetId = getCachedSpreadsheetId();
+      if (latestSheetId) {
+        setCustomSheetIdInput(latestSheetId);
+      }
+      if (token) {
+        setSheetsAuthStatusMsg('Connected! Permanent background token active (0 popups).');
+      } else if (!sheetsBridgeUrl.trim() && !googleOAuthRefreshToken.trim()) {
+        setSheetsAuthStatusMsg('Cleared persistent credentials.');
+      } else {
+        setSheetsAuthStatusMsg('Saved settings, but could not verify token yet. Check URL or credentials.');
+      }
+    } catch (err: any) {
+      setSheetsAuthStatusMsg(err.message || 'Verification failed');
+    } finally {
+      setIsTestingSheetsAuth(false);
+      setTimeout(() => setSheetsAuthStatusMsg(null), 5000);
+    }
+  };
 
   const handleBackupToSheetsFromSettings = async () => {
     let token = getGoogleAccessToken();
     if (!token) {
       try {
         await initGoogleAuth();
-        const authRes = await signInWithGoogle();
-        token = authRes.accessToken;
+        token = await ensureGoogleAccessToken({ allowPopup: true });
+        setSheetsConnectionMode(getGoogleConnectionMode());
+        setSheetsUserEmail(getSavedGoogleUserEmail());
       } catch (err: any) {
         setBackupFeedback(err.message || 'Could not connect Google account');
         setTimeout(() => setBackupFeedback(null), 4000);
         return;
       }
     }
+    if (!token) return;
     setIsBackingUpSheets(true);
     setBackupFeedback(null);
     setBackupProgressMsg('Checking Google Sheets...');
@@ -282,7 +692,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
       const acts = stravaActivities || [];
       const res = await batchBackupActivitiesToGoogleSheet(
         acts,
-        {},
+        stravaActivityDetails || {},
         profile,
         undefined,
         (prog) => {
@@ -293,10 +703,12 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
         let msg = '';
         if (res.backedUpCount > 0 && res.streamsBackedUpCount > 0) {
           msg = `Backed up ${res.backedUpCount} workouts & ${res.streamsBackedUpCount} streams!`;
-        } else if (res.streamsBackedUpCount > 0) {
-          msg = `Backed up ${res.streamsBackedUpCount} streams!`;
         } else if (res.backedUpCount > 0) {
           msg = `Backed up ${res.backedUpCount} workouts!`;
+        } else if (res.upgradedCount && res.upgradedCount > 0) {
+          msg = `Upgraded ${res.upgradedCount} rows with lossless metadata!`;
+        } else if (res.streamsBackedUpCount > 0) {
+          msg = `Backed up ${res.streamsBackedUpCount} streams!`;
         } else {
           msg = `All ${res.alreadyCount || acts.length} workouts & streams up to date!`;
         }
@@ -312,6 +724,114 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
     } finally {
       setIsBackingUpSheets(false);
       setBackupProgressMsg(null);
+    }
+  };
+
+  const handleRestoreFromSheetsFromSettings = async () => {
+    if (customSheetIdInput.trim()) {
+      setCustomSpreadsheetId(customSheetIdInput.trim());
+    }
+    let token = getGoogleAccessToken();
+    if (!token) {
+      try {
+        await initGoogleAuth();
+        token = await ensureGoogleAccessToken({ allowPopup: true });
+        setSheetsConnectionMode(getGoogleConnectionMode());
+        setSheetsUserEmail(getSavedGoogleUserEmail());
+      } catch (err: any) {
+        setRestoreFeedback({
+          type: 'err',
+          text: err.message || 'Could not connect Google account',
+        });
+        setTimeout(() => setRestoreFeedback(null), 5000);
+        return;
+      }
+    }
+    if (!token) return;
+
+    setIsRestoringSheets(true);
+    setRestoreFeedback(null);
+    setRestoreProgressMsg('Connecting to Google Sheets...');
+    try {
+      const res = await restoreWorkoutsFromGoogleSheet({
+        onProgress: (msg) => setRestoreProgressMsg(msg),
+      });
+      if (res.success) {
+        if (onActivitiesRestored) {
+          onActivitiesRestored(res.activities, res.detailsMap, res.healthLogs);
+        } else if (onActivitiesUpdated) {
+          onActivitiesUpdated(res.activities);
+        }
+        const streamPart =
+          res.streamsRestoredCount > 0 ? ` & ${res.streamsRestoredCount} streams` : '';
+        const healthPart =
+          res.healthLogs && res.healthLogs.length > 0
+            ? ` + ${res.healthLogs.length} health logs`
+            : '';
+        setRestoreFeedback({
+          type: 'ok',
+          text: `Restored ${res.restoredWorkoutsCount.toLocaleString()} workouts${streamPart}${healthPart} from Google Sheets!`,
+        });
+        setTimeout(() => setRestoreFeedback(null), 6000);
+      } else {
+        setRestoreFeedback({
+          type: 'err',
+          text: res.error || 'Could not restore from Google Sheets',
+        });
+        setTimeout(() => setRestoreFeedback(null), 6000);
+      }
+    } catch (err: any) {
+      setRestoreFeedback({
+        type: 'err',
+        text: err.message || 'Error restoring from Google Sheets',
+      });
+      setTimeout(() => setRestoreFeedback(null), 6000);
+    } finally {
+      setIsRestoringSheets(false);
+      setRestoreProgressMsg(null);
+    }
+  };
+
+  const handleImportBackupCsvFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setIsImportingCsv(true);
+    setRestoreFeedback(null);
+    try {
+      const csvText = await file.text();
+      const res = await restoreWorkoutsFromCsvText(csvText);
+      if (res.success) {
+        if (onActivitiesRestored) {
+          onActivitiesRestored(res.activities, res.detailsMap);
+        } else if (onActivitiesUpdated) {
+          onActivitiesUpdated(res.activities);
+        }
+        const dedupeNote =
+          res.duplicatesMerged > 0 ? ` (${res.duplicatesMerged} duplicates merged)` : '';
+        setRestoreFeedback({
+          type: 'ok',
+          text: `Restored ${res.restoredWorkoutsCount.toLocaleString()} workouts from ${
+            res.format === 'strava_export' ? 'Strava CSV' : 'Sheets Backup CSV'
+          }${dedupeNote}!`,
+        });
+        setTimeout(() => setRestoreFeedback(null), 6000);
+      } else {
+        setRestoreFeedback({
+          type: 'err',
+          text: res.error || 'Failed to import CSV backup',
+        });
+        setTimeout(() => setRestoreFeedback(null), 6000);
+      }
+    } catch (err: any) {
+      setRestoreFeedback({
+        type: 'err',
+        text: err.message || 'Failed to read CSV file',
+      });
+      setTimeout(() => setRestoreFeedback(null), 6000);
+    } finally {
+      setIsImportingCsv(false);
     }
   };
 
@@ -430,12 +950,12 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
 
   const handleResetPaceZonesSwim = () => {
     const t100 = parseMinSecToSeconds(swim100mStr, 84);
-    const t400 = parseMinSecToSeconds(swim400mStr, 355);
+    const t400 = parseMinSecToSeconds(swim400mStr, 372);
     const tempProfile: AthleteProfile = {
       ...profile,
       swim100mTimeSec: t100,
       swim400mTimeSec: t400,
-      swimPoolPace100mSec: parseMinSecToSeconds(swimPoolPaceStr, 90),
+      swimPoolPace100mSec: parseMinSecToSeconds(swimPoolPaceStr, 96),
       customPaceZonesSwim: undefined,
     };
     const defaultPaces = getAthleteSwimPaceZones(tempProfile);
@@ -903,74 +1423,120 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
     setTimeout(checkTabScroll, 250);
   };
 
-  // Synchronize when opening
+  // Synchronize when opening the modal (do not overwrite unsaved user edits while already open)
   useEffect(() => {
     if (isOpen) {
-      if (!wasOpenRef.current && initialTab) {
-        setActiveTab(initialTab);
+      if (!wasOpenRef.current) {
+        if (initialTab) {
+          setActiveTab(initialTab);
+        }
+        wasOpenRef.current = true;
+        setBirthDate(profile.birthDate || '');
+        const computed = calculateAgeFromBirthDate(profile.birthDate);
+        setAge(computed !== null ? computed : profile.age);
+        setHeightCm(profile.heightCm);
+        setWeightKg(profile.weightKg);
+        setMaxHeartRate(profile.maxHeartRate);
+        setRestingHeartRate(profile.restingHeartRate);
+        setPeriodization(profile.periodization || '4weeks');
+
+        setThresholdHeartRateRun(profile.thresholdHeartRateRun);
+        setPaceOutdoorStr(formatSecondsToMinSec(profile.thresholdPaceRunOutdoorSec));
+        setPaceTreadmillStr(formatSecondsToMinSec(profile.thresholdPaceRunTreadmillSec));
+
+        setThresholdHeartRateBike(profile.thresholdHeartRateBike);
+        setBikeFtp(profile.bikeFtp);
+        setBikeCrankLengthMm(profile.bikeCrankLengthMm || 172.5);
+        setBikeCrankLengths(profile.bikeCrankLengths || {});
+
+        setSwim100mStr(formatSecondsToMinSec(profile.swim100mTimeSec));
+        setSwim400mStr(formatSecondsToMinSec(profile.swim400mTimeSec));
+        setSwimPoolPaceStr(formatSecondsToMinSec(profile.swimPoolPace100mSec));
+        setSwimOpenWaterPaceStr(formatSecondsToMinSec(profile.swimOpenWaterPace100mSec));
+        setSwimTssMode(profile.swimTssMode || 'sTSS');
+        setThresholdHeartRateSwim(
+          profile.thresholdHeartRateSwim ||
+            (profile.thresholdHeartRateRun ? profile.thresholdHeartRateRun - 12 : 156)
+        );
+        setPreferredSwimProtocol(profile.preferredSwimProtocol || 'btf');
+
+        const baseOutside = getAthletePaceZones(profile, false);
+        setPaceZonesOutsideState(
+          baseOutside.map((z) => {
+            const custom = profile.customPaceZones?.[z.zone];
+            return {
+              zone: z.zone,
+              name: z.name,
+              minPaceStr: custom
+                ? formatSecondsToMinSec(custom.minPaceSec)
+                : formatSecondsToMinSec(z.minPaceSec),
+              maxPaceStr: custom
+                ? formatSecondsToMinSec(custom.maxPaceSec)
+                : formatSecondsToMinSec(z.maxPaceSec),
+              color: z.color,
+              description: z.description,
+            };
+          })
+        );
+
+        const baseTreadmill = getAthletePaceZones(profile, true);
+        setPaceZonesTreadmillState(
+          baseTreadmill.map((z) => {
+            const custom = profile.customPaceZonesTreadmill?.[z.zone];
+            return {
+              zone: z.zone,
+              name: z.name,
+              minPaceStr: custom
+                ? formatSecondsToMinSec(custom.minPaceSec)
+                : formatSecondsToMinSec(z.minPaceSec),
+              maxPaceStr: custom
+                ? formatSecondsToMinSec(custom.maxPaceSec)
+                : formatSecondsToMinSec(z.maxPaceSec),
+              color: z.color,
+              description: z.description,
+            };
+          })
+        );
+
+        const baseSwimPaces = getAthleteSwimPaceZones(profile);
+        const swimOffsets = [
+          'CSS +15s & slower',
+          'CSS +8 to +15s',
+          'CSS +2 to +8s',
+          'CSS -2 to +2s',
+          '< CSS -2s (sprint)',
+        ];
+        setPaceZonesSwimState(
+          baseSwimPaces.map((z, i) => {
+            const custom = profile.customPaceZonesSwim?.[z.zone];
+            return {
+              zone: z.zone,
+              name: z.name,
+              offsetFormula: swimOffsets[i] || '',
+              minPaceStr: custom
+                ? formatSecondsToMinSec(custom.minPaceSec)
+                : formatSecondsToMinSec(z.minPaceSec),
+              maxPaceStr: custom
+                ? formatSecondsToMinSec(custom.maxPaceSec)
+                : formatSecondsToMinSec(z.maxPaceSec),
+              color: z.color,
+              description: z.description,
+            };
+          })
+        );
+
+        setInjuries(profile.injuries || DEFAULT_INJURIES);
+        setWeeklyAvailability(profile.weeklyAvailability || DEFAULT_WEEKLY_AVAILABILITY);
+
+        setTempTitle(brandTitle);
+        setTempSubtitle(brandSubtitle);
+
+        const currentG = propGoals || loadAthleteGoals();
+        setGoals(currentG);
+        setInitialGoalsSnapshot(JSON.stringify(currentG));
+
+        setSavedFeedback(false);
       }
-      wasOpenRef.current = true;
-      setBirthDate(profile.birthDate || '');
-      const computed = calculateAgeFromBirthDate(profile.birthDate);
-      setAge(computed !== null ? computed : profile.age);
-      setHeightCm(profile.heightCm);
-      setWeightKg(profile.weightKg);
-      setMaxHeartRate(profile.maxHeartRate);
-      setRestingHeartRate(profile.restingHeartRate);
-      setPeriodization(profile.periodization || '4weeks');
-
-      setThresholdHeartRateRun(profile.thresholdHeartRateRun);
-      setPaceOutdoorStr(formatSecondsToMinSec(profile.thresholdPaceRunOutdoorSec));
-      setPaceTreadmillStr(formatSecondsToMinSec(profile.thresholdPaceRunTreadmillSec));
-
-      setThresholdHeartRateBike(profile.thresholdHeartRateBike);
-      setBikeFtp(profile.bikeFtp);
-      setBikeCrankLengthMm(profile.bikeCrankLengthMm || 172.5);
-      setBikeCrankLengths(profile.bikeCrankLengths || {});
-
-      setSwim100mStr(formatSecondsToMinSec(profile.swim100mTimeSec));
-      setSwim400mStr(formatSecondsToMinSec(profile.swim400mTimeSec));
-      setSwimPoolPaceStr(formatSecondsToMinSec(profile.swimPoolPace100mSec));
-      setSwimOpenWaterPaceStr(formatSecondsToMinSec(profile.swimOpenWaterPace100mSec));
-      setSwimTssMode(profile.swimTssMode || 'sTSS');
-
-      const baseOutside = getAthletePaceZones(profile, false);
-      setPaceZonesOutsideState(baseOutside.map((z) => {
-        const custom = profile.customPaceZones?.[z.zone];
-        return {
-          zone: z.zone,
-          name: z.name,
-          minPaceStr: custom ? formatSecondsToMinSec(custom.minPaceSec) : formatSecondsToMinSec(z.minPaceSec),
-          maxPaceStr: custom ? formatSecondsToMinSec(custom.maxPaceSec) : formatSecondsToMinSec(z.maxPaceSec),
-          color: z.color,
-          description: z.description,
-        };
-      }));
-
-      const baseTreadmill = getAthletePaceZones(profile, true);
-      setPaceZonesTreadmillState(baseTreadmill.map((z) => {
-        const custom = profile.customPaceZonesTreadmill?.[z.zone];
-        return {
-          zone: z.zone,
-          name: z.name,
-          minPaceStr: custom ? formatSecondsToMinSec(custom.minPaceSec) : formatSecondsToMinSec(z.minPaceSec),
-          maxPaceStr: custom ? formatSecondsToMinSec(custom.maxPaceSec) : formatSecondsToMinSec(z.maxPaceSec),
-          color: z.color,
-          description: z.description,
-        };
-      }));
-
-      setInjuries(profile.injuries || DEFAULT_INJURIES);
-      setWeeklyAvailability(profile.weeklyAvailability || DEFAULT_WEEKLY_AVAILABILITY);
-
-      setTempTitle(brandTitle);
-      setTempSubtitle(brandSubtitle);
-
-      const currentG = propGoals || loadAthleteGoals();
-      setGoals(currentG);
-      setInitialGoalsSnapshot(JSON.stringify(currentG));
-
-      setSavedFeedback(false);
     } else {
       wasOpenRef.current = false;
     }
@@ -1407,7 +1973,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
 
   // Live CSS calculation
   const t100 = parseMinSecToSeconds(swim100mStr, 84);
-  const t400 = parseMinSecToSeconds(swim400mStr, 355);
+  const t400 = parseMinSecToSeconds(swim400mStr, 372);
   const liveCss = calculateCss(t100, t400);
 
   // Live zones preview
@@ -1428,8 +1994,8 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
     bikeCrankLengths,
     swim100mTimeSec: t100,
     swim400mTimeSec: t400,
-    swimPoolPace100mSec: parseMinSecToSeconds(swimPoolPaceStr, 90),
-    swimOpenWaterPace100mSec: parseMinSecToSeconds(swimOpenWaterPaceStr, 98),
+    swimPoolPace100mSec: parseMinSecToSeconds(swimPoolPaceStr, 96),
+    swimOpenWaterPace100mSec: parseMinSecToSeconds(swimOpenWaterPaceStr, 105),
     swimTssMode,
     thresholdHeartRateSwim: Number(thresholdHeartRateSwim) || 156,
     preferredSwimProtocol,
@@ -1487,8 +2053,8 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
 
       swim100mTimeSec: t100,
       swim400mTimeSec: t400,
-      swimPoolPace100mSec: parseMinSecToSeconds(swimPoolPaceStr, 90),
-      swimOpenWaterPace100mSec: parseMinSecToSeconds(swimOpenWaterPaceStr, 98),
+      swimPoolPace100mSec: parseMinSecToSeconds(swimPoolPaceStr, 96),
+      swimOpenWaterPace100mSec: parseMinSecToSeconds(swimOpenWaterPaceStr, 105),
       swimTssMode,
       thresholdHeartRateSwim: Math.max(70, Math.min(220, Number(thresholdHeartRateSwim) || 156)),
       preferredSwimProtocol,
@@ -1530,9 +2096,9 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
     setBikeCrankLengthMm(172.5);
     setBikeCrankLengths({});
     setSwim100mStr('1:24');
-    setSwim400mStr('5:55');
-    setSwimPoolPaceStr('1:30');
-    setSwimOpenWaterPaceStr('1:38');
+    setSwim400mStr('6:12');
+    setSwimPoolPaceStr('1:36');
+    setSwimOpenWaterPaceStr('1:45');
     setSwimTssMode('sTSS');
     setThresholdHeartRateSwim(156);
     setPreferredSwimProtocol('btf');
@@ -1676,13 +2242,13 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
               onClick={() => handleSelectTab('swimming')}
               className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                 activeTab === 'swimming'
-                  ? 'bg-amber-500 text-slate-950 font-black shadow-sm border-2 border-slate-400 dark:border-slate-500'
+                  ? 'bg-sky-500 text-slate-950 font-black shadow-sm border-2 border-sky-300 dark:border-sky-400'
                   : theme === 'light'
-                  ? 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                  : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                  ? 'text-sky-700 hover:text-sky-900 hover:bg-sky-50'
+                  : 'text-sky-400 hover:text-sky-300 hover:bg-slate-800'
               }`}
             >
-              <Waves className="w-3.5 h-3.5 text-sky-400" />
+              <Waves className={`w-3.5 h-3.5 ${activeTab === 'swimming' ? 'text-slate-950' : 'text-sky-400'}`} />
               <span>Swim</span>
             </button>
 
@@ -1695,13 +2261,13 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
               onClick={() => handleSelectTab('cycling')}
               className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                 activeTab === 'cycling'
-                  ? 'bg-amber-500 text-slate-950 font-black shadow-sm border-2 border-slate-400 dark:border-slate-500'
+                  ? 'bg-orange-500 text-slate-950 font-black shadow-sm border-2 border-orange-300 dark:border-orange-400'
                   : theme === 'light'
-                  ? 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                  : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                  ? 'text-orange-700 hover:text-orange-900 hover:bg-orange-50'
+                  : 'text-orange-400 hover:text-orange-300 hover:bg-slate-800'
               }`}
             >
-              <Bike className="w-3.5 h-3.5 text-orange-400" />
+              <Bike className={`w-3.5 h-3.5 ${activeTab === 'cycling' ? 'text-slate-950' : 'text-orange-400'}`} />
               <span>Bike</span>
             </button>
 
@@ -1714,13 +2280,13 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
               onClick={() => handleSelectTab('running')}
               className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                 activeTab === 'running'
-                  ? 'bg-amber-500 text-slate-950 font-black shadow-sm border-2 border-slate-400 dark:border-slate-500'
+                  ? 'bg-rose-500 text-white font-black shadow-sm border-2 border-rose-300 dark:border-rose-400'
                   : theme === 'light'
-                  ? 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                  : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                  ? 'text-rose-700 hover:text-rose-900 hover:bg-rose-50'
+                  : 'text-rose-400 hover:text-rose-300 hover:bg-slate-800'
               }`}
             >
-              <Footprints className="w-3.5 h-3.5 text-amber-400" />
+              <Footprints className={`w-3.5 h-3.5 ${activeTab === 'running' ? 'text-white' : 'text-rose-400'}`} />
               <span>Run</span>
             </button>
 
@@ -1789,6 +2355,9 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
           {/* TAB 0: APP (STRAVA, DARK/LIGHT, DENSITY, TITLE) */}
           {activeTab === 'settings' && (
             <div className="space-y-3.5">
+              {/* 0. Firebase Cloud Vault — Save & Restore All Settings Across Sessions */}
+              <CloudVaultSection theme={theme} />
+
               {/* 1. Connected Services & Integrations (Strava & Garmin in the SAME box) */}
               <div
                 className={`p-3.5 rounded-2xl border space-y-3.5 ${
@@ -1971,14 +2540,14 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                 />
 
                 {/* Section C: Google Sheets Training Log & Streams Backup */}
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2.5">
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
                       <div className="w-6 h-6 rounded-full bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0">
                         <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400" />
                       </div>
-                      <div>
-                        <div className="flex items-center gap-1.5">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           <span
                             className={`text-xs font-bold ${
                               theme === 'light' ? 'text-slate-800' : 'text-slate-200'
@@ -1986,26 +2555,46 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                           >
                             Google Sheets Cloud Backup
                           </span>
-                          <span className="text-[10px] text-emerald-500 font-medium">Workouts &amp; Streams</span>
+                          <span className="text-[10px] text-emerald-500 font-medium">Workouts, Health &amp; Streams</span>
                         </div>
-                        <p className="text-[11px] text-slate-400 mt-0.5">
-                          Back up workouts, biometric recovery, and telemetry streams to your Google Sheet
+                        <p className="text-[11px] text-slate-400 mt-0.5 truncate">
+                          {sheetsConnectionMode === 'bridge'
+                            ? `Permanent Apps Script Bridge${sheetsUserEmail ? ` (${sheetsUserEmail})` : ' • No Popups'}`
+                            : sheetsConnectionMode === 'refresh_token'
+                            ? `Permanent OAuth Auto-Refresh${sheetsUserEmail ? ` (${sheetsUserEmail})` : ''}`
+                            : getGoogleAccessToken()
+                            ? `Connected${sheetsUserEmail ? ` as ${sheetsUserEmail}` : ' (1h browser session)'}`
+                            : 'Back up workouts, recovery & streams to your Google Sheet'}
                         </p>
                       </div>
                     </div>
-                    {getGoogleAccessToken() && (
-                      <span className="text-[10px] font-bold text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-md flex items-center gap-1 font-mono">
-                        <Check className="w-3 h-3 stroke-[3]" /> Connected
+                    {sheetsConnectionMode === 'bridge' || sheetsConnectionMode === 'refresh_token' ? (
+                      <span className="text-[10px] font-bold text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-md flex items-center gap-1 font-mono shrink-0">
+                        <Check className="w-3 h-3 stroke-[3]" /> Auto-Sync
+                      </span>
+                    ) : getGoogleAccessToken() ? (
+                      <span className="text-[10px] font-bold text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-md flex items-center gap-1 font-mono shrink-0">
+                        <Check className="w-3 h-3 stroke-[3]" /> Active
+                      </span>
+                    ) : (
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-md font-mono shrink-0 ${
+                          theme === 'light'
+                            ? 'text-slate-500 bg-slate-200/60 border border-slate-300'
+                            : 'text-slate-400 bg-slate-900 border border-slate-800'
+                        }`}
+                      >
+                        Offline
                       </span>
                     )}
                   </div>
 
-                  <div className="pt-0.5 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <div className="pt-0.5 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={handleBackupToSheetsFromSettings}
-                      disabled={isBackingUpSheets || (!stravaActivities || stravaActivities.length === 0)}
-                      className={`flex-1 py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-2 transition-all shadow-xs cursor-pointer ${
+                      disabled={isBackingUpSheets || isRestoringSheets || (!stravaActivities || stravaActivities.length === 0)}
+                      className={`flex-1 min-w-[140px] py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-2 transition-all shadow-xs cursor-pointer ${
                         backupFeedback
                           ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
                           : theme === 'light'
@@ -2031,6 +2620,77 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                       )}
                     </button>
 
+                    <button
+                      type="button"
+                      onClick={handleRestoreFromSheetsFromSettings}
+                      disabled={isRestoringSheets || isBackingUpSheets || isImportingCsv}
+                      className={`py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                        theme === 'light'
+                          ? 'bg-sky-50 hover:bg-sky-100 text-sky-900 border-sky-200 shadow-xs'
+                          : 'bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border-sky-500/30'
+                      } disabled:opacity-50 disabled:cursor-not-allowed active:scale-98`}
+                      title="Restore full workout history, streams & health logs from your Google Sheet"
+                    >
+                      {isRestoringSheets ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
+                          <span>{restoreProgressMsg || 'Restoring...'}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Download className="w-3.5 h-3.5 text-sky-400" />
+                          <span>Restore from Sheets</span>
+                        </>
+                      )}
+                    </button>
+
+                    <input
+                      ref={backupCsvInputRef}
+                      type="file"
+                      accept=".csv,text/csv"
+                      onChange={handleImportBackupCsvFile}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => backupCsvInputRef.current?.click()}
+                      disabled={isImportingCsv || isRestoringSheets || isBackingUpSheets}
+                      className={`py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                        theme === 'light'
+                          ? 'bg-white hover:bg-slate-100 text-slate-700 border-slate-200 shadow-xs'
+                          : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-800'
+                      } disabled:opacity-50 disabled:cursor-not-allowed active:scale-98`}
+                      title="Restore workouts from an exported Google Sheets Workouts CSV or Strava activities.csv"
+                    >
+                      {isImportingCsv ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" />
+                          <span>Importing CSV...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Upload className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>Import Backup CSV</span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowSheetsAuthSetup((prev) => !prev)}
+                      className={`py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+                        showSheetsAuthSetup
+                          ? 'bg-amber-500 text-slate-950 border-amber-400 font-black'
+                          : theme === 'light'
+                          ? 'bg-white hover:bg-slate-100 text-slate-700 border-slate-200 shadow-xs'
+                          : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-800'
+                      }`}
+                      title="Configure permanent no-popup Google Sheets sync"
+                    >
+                      <Key className="w-3.5 h-3.5 text-amber-400" />
+                      <span>{showSheetsAuthSetup ? 'Hide Setup' : 'Keep Signed In'}</span>
+                    </button>
+
                     {getCachedSpreadsheetId() && (
                       <a
                         href={`https://docs.google.com/spreadsheets/d/${getCachedSpreadsheetId()}`}
@@ -2048,6 +2708,306 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                       </a>
                     )}
                   </div>
+
+                  {restoreFeedback && (
+                    <div
+                      className={`p-2.5 rounded-xl border text-xs font-semibold flex items-center gap-2 ${
+                        restoreFeedback.type === 'ok'
+                          ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                          : 'bg-rose-500/15 border-rose-500/30 text-rose-300'
+                      }`}
+                    >
+                      {restoreFeedback.type === 'ok' ? (
+                        <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+                      ) : (
+                        <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                      )}
+                      <span>{restoreFeedback.text}</span>
+                    </div>
+                  )}
+
+                  {/* Integrated In-App Permanent Sync & Official Branding Setup Drawer */}
+                  {showSheetsAuthSetup && (
+                    <div
+                      className={`mt-2 p-3 rounded-xl border space-y-3 text-xs ${
+                        theme === 'light'
+                          ? 'bg-white border-slate-200 text-slate-700'
+                          : 'bg-slate-900/90 border-slate-800 text-slate-300'
+                      }`}
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div>
+                          <div className="font-bold text-emerald-400 flex items-center gap-1.5">
+                            <ShieldCheck className="w-4 h-4 shrink-0" />
+                            <span>Permanent, Popup-Free Google Sheets Sync ($0)</span>
+                          </div>
+                          <p className="text-[11px] text-slate-400 mt-0.5">
+                            Eliminate the 1-hour token expiry, browser login popups, and unverified-app warnings.
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* Segmented Mode Selector matching 8W/12W/24W/52W button style */}
+                      <div
+                        className={`inline-flex flex-wrap items-center gap-1 rounded-xl p-1 border ${
+                          theme === 'light'
+                            ? 'bg-slate-100 border-slate-200'
+                            : 'bg-slate-950/90 border-slate-800'
+                        }`}
+                      >
+                        {(
+                          [
+                            { id: 'bridge', label: '1. Apps Script Bridge (Best • No Popups)' },
+                            { id: 'oauth', label: '2. OAuth Refresh Token' },
+                            { id: 'branding', label: '3. Fix Popup Name & Warning' },
+                          ] as const
+                        ).map((tab) => {
+                          const active = sheetsSetupTab === tab.id;
+                          return (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              onClick={() => setSheetsSetupTab(tab.id)}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                                active
+                                  ? 'bg-amber-500 text-slate-950 font-black shadow-xs'
+                                  : theme === 'light'
+                                  ? 'text-slate-600 hover:text-slate-900'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {tab.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {sheetsSetupTab === 'bridge' && (
+                        <div className="space-y-2.5">
+                          <div
+                            className={`p-2.5 rounded-lg border text-[11px] space-y-1.5 ${
+                              theme === 'light'
+                                ? 'bg-slate-50 border-slate-200 text-slate-600'
+                                : 'bg-slate-950/70 border-slate-800/80 text-slate-300'
+                            }`}
+                          >
+                            <p className="font-semibold text-emerald-400">
+                              How it works (Takes 60 seconds • Works forever like Garmin &amp; Strava):
+                            </p>
+                            <ol className="list-decimal list-inside space-y-1 text-[11px] text-slate-400">
+                              <li>
+                                Open your <strong className="text-slate-200">GymFIT Training Log</strong> Google Sheet and click{' '}
+                                <strong className="text-slate-200">Extensions &rarr; Apps Script</strong>.
+                              </li>
+                              <li>
+                                Click <strong className="text-amber-400">Copy Bridge Script</strong> below, paste it into{' '}
+                                <code className="text-emerald-400">Code.gs</code>, and save.
+                              </li>
+                              <li>
+                                Click <strong className="text-slate-200">Deploy &rarr; New deployment &rarr; Web app</strong>{' '}
+                                (Execute as: <strong className="text-slate-200">Me</strong>, Who has access:{' '}
+                                <strong className="text-slate-200">Anyone</strong>) and paste the Web App URL below.
+                              </li>
+                            </ol>
+                            <div className="pt-1">
+                              <button
+                                type="button"
+                                onClick={handleCopyBridgeScript}
+                                className={`py-1.5 px-2.5 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                                  copiedBridgeScript
+                                    ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                                    : theme === 'light'
+                                    ? 'bg-white hover:bg-slate-100 border-slate-300 text-slate-800'
+                                    : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-amber-400'
+                                }`}
+                              >
+                                {copiedBridgeScript ? (
+                                  <>
+                                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                    <span>Copied Apps Script to Clipboard!</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-3.5 h-3.5" />
+                                    <span>Copy Bridge Script (Code.gs)</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="block text-[11px] font-bold text-slate-400">
+                              Apps Script Web App URL
+                            </label>
+                            <input
+                              type="url"
+                              value={sheetsBridgeUrl}
+                              onChange={(e) => setSheetsBridgeUrl(e.target.value)}
+                              placeholder="https://script.google.com/macros/s/.../exec"
+                              className={`w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono ${
+                                theme === 'light'
+                                  ? 'bg-slate-50 border-slate-300 text-slate-900'
+                                  : 'bg-slate-950 border-slate-800 text-slate-100'
+                              }`}
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="block text-[11px] font-bold text-slate-400">
+                              Google Sheet URL or Spreadsheet ID (Optional — auto-detected by Bridge)
+                            </label>
+                            <input
+                              type="text"
+                              value={customSheetIdInput}
+                              onChange={(e) => setCustomSheetIdInput(e.target.value)}
+                              placeholder="https://docs.google.com/spreadsheets/d/..."
+                              className={`w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono ${
+                                theme === 'light'
+                                  ? 'bg-slate-50 border-slate-300 text-slate-900'
+                                  : 'bg-slate-950 border-slate-800 text-slate-100'
+                              }`}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {sheetsSetupTab === 'oauth' && (
+                        <div className="space-y-2">
+                          <p className="text-[11px] text-slate-400">
+                            Just like Strava Sync, you can provide your own Google OAuth Client ID, Client Secret, and Refresh Token so Fit Track silently refreshes tokens in the background without popups.
+                          </p>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-400 mb-0.5">
+                                Google OAuth Client ID
+                              </label>
+                              <input
+                                type="text"
+                                value={googleOAuthClientId}
+                                onChange={(e) => setGoogleOAuthClientId(e.target.value)}
+                                placeholder="...apps.googleusercontent.com"
+                                className={`w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono ${
+                                  theme === 'light'
+                                    ? 'bg-slate-50 border-slate-300 text-slate-900'
+                                    : 'bg-slate-950 border-slate-800 text-slate-100'
+                                }`}
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-400 mb-0.5">
+                                Google OAuth Client Secret
+                              </label>
+                              <input
+                                type="password"
+                                value={googleOAuthClientSecret}
+                                onChange={(e) => setGoogleOAuthClientSecret(e.target.value)}
+                                placeholder="GOCSPX-..."
+                                className={`w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono ${
+                                  theme === 'light'
+                                    ? 'bg-slate-50 border-slate-300 text-slate-900'
+                                    : 'bg-slate-950 border-slate-800 text-slate-100'
+                                }`}
+                              />
+                            </div>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-bold text-slate-400 mb-0.5">
+                              Persistent Google Refresh Token
+                            </label>
+                            <input
+                              type="password"
+                              value={googleOAuthRefreshToken}
+                              onChange={(e) => setGoogleOAuthRefreshToken(e.target.value)}
+                              placeholder="1//0..."
+                              className={`w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono ${
+                                theme === 'light'
+                                  ? 'bg-slate-50 border-slate-300 text-slate-900'
+                                  : 'bg-slate-950 border-slate-800 text-slate-100'
+                              }`}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {sheetsSetupTab === 'branding' && (
+                        <div
+                          className={`p-2.5 rounded-lg border text-[11px] space-y-2 ${
+                            theme === 'light'
+                              ? 'bg-slate-50 border-slate-200 text-slate-600'
+                              : 'bg-slate-950/70 border-slate-800/80 text-slate-300'
+                          }`}
+                        >
+                          <div>
+                            <span className="font-bold text-amber-400">
+                              1. Replace &ldquo;gen-lang-client-0787159188.firebaseapp.com&rdquo; with &ldquo;Fit Track&rdquo; ($0):
+                            </span>
+                            <p className="text-slate-400 mt-0.5">
+                              Open <strong className="text-slate-200">Google Cloud Console &rarr; APIs &amp; Services &rarr; OAuth consent screen</strong> for project{' '}
+                              <code className="text-emerald-400">gen-lang-client-0787159188</code>, click <strong className="text-slate-200">Edit App</strong>, and set{' '}
+                              <strong className="text-slate-200">App name</strong> to <strong className="text-emerald-400">Fit Track</strong> (and upload your app logo). The Google login prompt will then officially display{' '}
+                              <em>&ldquo;Choose an account to continue to Fit Track&rdquo;</em>.
+                            </p>
+                          </div>
+                          <div>
+                            <span className="font-bold text-amber-400">
+                              2. Remove the &ldquo;Google hasn&rsquo;t verified this app&rdquo; Warning Screen ($0):
+                            </span>
+                            <p className="text-slate-400 mt-0.5">
+                              Use <strong className="text-emerald-400">Tab 1 (Apps Script Bridge)</strong> above to bypass browser OAuth popups completely, or add your Google email under{' '}
+                              <strong className="text-slate-200">OAuth consent screen &rarr; Test users</strong> so Google recognizes your account as an authorized developer/tester.
+                            </p>
+                          </div>
+                        </div>
+                      )}
+
+                      {sheetsSetupTab !== 'branding' && (
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={handleSaveAndTestPermanentSheetsAuth}
+                            disabled={isTestingSheetsAuth}
+                            className="py-1.5 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs flex items-center gap-1.5 cursor-pointer transition-all"
+                          >
+                            {isTestingSheetsAuth ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                <span>Verifying...</span>
+                              </>
+                            ) : (
+                              <>
+                                <Check className="w-3.5 h-3.5 stroke-[3]" />
+                                <span>Save &amp; Activate Permanent Sync</span>
+                              </>
+                            )}
+                          </button>
+
+                          {(sheetsConnectionMode !== 'disconnected' || getGoogleAccessToken()) && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await signOutGoogle(true);
+                                setSheetsBridgeUrl('');
+                                setGoogleOAuthRefreshToken('');
+                                setSheetsConnectionMode('disconnected');
+                                setSheetsAuthStatusMsg('Disconnected Google Sheets credentials.');
+                              }}
+                              className="py-1.5 px-2.5 rounded-lg bg-rose-950/40 hover:bg-rose-900/50 text-rose-300 border border-rose-800/60 text-[11px] font-bold cursor-pointer"
+                            >
+                              Disconnect
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {sheetsAuthStatusMsg && (
+                        <div className="text-[11px] font-semibold text-emerald-400 flex items-center gap-1.5 pt-0.5">
+                          <Check className="w-3.5 h-3.5 shrink-0" />
+                          <span>{sheetsAuthStatusMsg}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -3156,103 +4116,341 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
               <div className="p-3 rounded-2xl bg-slate-950/80 border border-slate-800 text-xs text-slate-300 flex items-start gap-2.5">
                 <Waves className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
                 <p>
-                  Enter your all-out 100m and 400m test times. FIT Track automatically derives your <strong>Critical Swim Speed (CSS)</strong> to calculate Swim TSS (sTSS) for pool swims and open water swims.
+                  FIT Track uses a <strong>Dual CSS System</strong>: <strong>Regular CSS (Pool)</strong> (derived from your 100m &amp; 400m pool tests) calculates sTSS for Pool Swims and Pool Triathlons, while <strong>OW CSS (Open Water)</strong> (default <code className="text-sky-300">1:45/100m</code>) calculates sTSS for Outdoor/Open Water Swims and models all Open Water races (750m, 1,500m, 70.3, and Ironman).
                 </p>
               </div>
 
+              {/* CSS Calculator Header */}
+              <div className="flex items-start justify-between gap-3 pt-0.5">
+                <div>
+                  <h4
+                    className={`text-sm sm:text-base font-black tracking-tight ${
+                      theme === 'light' ? 'text-slate-900' : 'text-white'
+                    }`}
+                  >
+                    Critical Swim Speed (CSS) Calculator
+                  </h4>
+                  <p
+                    className={`text-[11px] sm:text-xs mt-0.5 ${
+                      theme === 'light' ? 'text-slate-500' : 'text-slate-400'
+                    }`}
+                  >
+                    Enter your 100m &amp; 400m time trials using the minute and second boxes below
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSwim100mStr('1:24');
+                    setSwim400mStr('6:12');
+                    setSwimPoolPaceStr('1:36');
+                    setSwimOpenWaterPaceStr('1:45');
+                  }}
+                  className={`px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-all cursor-pointer shrink-0 ${
+                    theme === 'light'
+                      ? 'bg-sky-50/70 hover:bg-sky-100/80 text-sky-600 border-sky-200'
+                      : 'bg-sky-950/50 hover:bg-sky-900/60 text-sky-300 border-sky-800/70'
+                  }`}
+                >
+                  Reset Defaults
+                </button>
+              </div>
+
               {/* Time Trial Inputs for CSS */}
-              <div className="grid grid-cols-2 gap-2 sm:gap-3">
-                <div className="p-2.5 sm:p-3.5 rounded-2xl bg-slate-950 border border-slate-800 flex flex-col gap-1.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3.5">
+                <div
+                  className={`p-3.5 sm:p-4 rounded-2xl border flex flex-col justify-between gap-2.5 ${
+                    theme === 'light'
+                      ? 'bg-white border-slate-200 shadow-xs'
+                      : 'bg-slate-950 border-slate-800'
+                  }`}
+                >
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-semibold text-sky-300">Swim 100m TT</label>
-                    <span className="text-[10px] text-slate-500">mm:ss</span>
+                    <label
+                      className={`text-xs sm:text-sm font-bold ${
+                        theme === 'light' ? 'text-sky-600' : 'text-sky-400'
+                      }`}
+                    >
+                      Swim 100m TT
+                    </label>
+                    <span className="text-[11px] font-mono text-slate-400">mm:ss</span>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      placeholder="1:35"
-                      value={swim100mStr}
-                      onChange={(e) => setSwim100mStr(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 sm:px-3 sm:py-2 text-sm font-bold font-mono text-white focus:outline-none focus:border-amber-400"
-                    />
+
+                  <MinSecBoxInput
+                    valueStr={swim100mStr}
+                    defaultSec={84}
+                    theme={theme}
+                    accentColor="sky"
+                    ariaLabelPrefix="Swim 100m TT"
+                    onChange={(val) => {
+                      setSwim100mStr(val);
+                      const new100 = parseMinSecToSeconds(val, 84);
+                      const new400 = parseMinSecToSeconds(swim400mStr, 372);
+                      if (new400 > new100) {
+                        const css = calculateCss(new100, new400);
+                        const newPoolStr = formatSecondsToMinSec(css.cssPace100mSec);
+                        setSwimPoolPaceStr(newPoolStr);
+                        const updatedZones = getAthleteSwimPaceZones({
+                          ...profile,
+                          swim100mTimeSec: new100,
+                          swim400mTimeSec: new400,
+                          swimPoolPace100mSec: css.cssPace100mSec,
+                          customPaceZonesSwim: undefined,
+                        });
+                        const offsets = [
+                          'CSS +15s & slower',
+                          'CSS +8 to +15s',
+                          'CSS +2 to +8s',
+                          'CSS -2 to +2s',
+                          '< CSS -2s (sprint)',
+                        ];
+                        setPaceZonesSwimState(
+                          updatedZones.map((z, i) => ({
+                            zone: z.zone,
+                            name: z.name,
+                            offsetFormula: offsets[i] || '',
+                            minPaceStr: formatSecondsToMinSec(z.minPaceSec),
+                            maxPaceStr: formatSecondsToMinSec(z.maxPaceSec),
+                            color: z.color,
+                            description: z.description,
+                          }))
+                        );
+                      }
+                    }}
+                  />
+
+                  <div className="flex items-center justify-between pt-0.5">
+                    <span
+                      className={`text-[11px] font-semibold ${
+                        theme === 'light' ? 'text-slate-700' : 'text-slate-400'
+                      }`}
+                    >
+                      {t100} seconds
+                    </span>
+                    <span className="text-[11px] font-mono text-slate-400">
+                      {formatSecondsToMinSec(t100)} /100m
+                    </span>
                   </div>
-                  <span className="text-[11px] text-slate-500">{t100} seconds</span>
                 </div>
 
-                <div className="p-2.5 sm:p-3.5 rounded-2xl bg-slate-950 border border-slate-800 flex flex-col gap-1.5">
+                <div
+                  className={`p-3.5 sm:p-4 rounded-2xl border flex flex-col justify-between gap-2.5 ${
+                    theme === 'light'
+                      ? 'bg-white border-slate-200 shadow-xs'
+                      : 'bg-slate-950 border-slate-800'
+                  }`}
+                >
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-semibold text-sky-300">Swim 400m TT</label>
-                    <span className="text-[10px] text-slate-500">mm:ss</span>
+                    <label
+                      className={`text-xs sm:text-sm font-bold ${
+                        theme === 'light' ? 'text-sky-600' : 'text-sky-400'
+                      }`}
+                    >
+                      Swim 400m TT
+                    </label>
+                    <span className="text-[11px] font-mono text-slate-400">mm:ss</span>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      placeholder="6:55"
-                      value={swim400mStr}
-                      onChange={(e) => setSwim400mStr(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 sm:px-3 sm:py-2 text-sm font-bold font-mono text-white focus:outline-none focus:border-amber-400"
-                    />
+
+                  <MinSecBoxInput
+                    valueStr={swim400mStr}
+                    defaultSec={372}
+                    theme={theme}
+                    accentColor="sky"
+                    ariaLabelPrefix="Swim 400m TT"
+                    onChange={(val) => {
+                      setSwim400mStr(val);
+                      const new100 = parseMinSecToSeconds(swim100mStr, 84);
+                      const new400 = parseMinSecToSeconds(val, 372);
+                      if (new400 > new100) {
+                        const css = calculateCss(new100, new400);
+                        const newPoolStr = formatSecondsToMinSec(css.cssPace100mSec);
+                        setSwimPoolPaceStr(newPoolStr);
+                        const updatedZones = getAthleteSwimPaceZones({
+                          ...profile,
+                          swim100mTimeSec: new100,
+                          swim400mTimeSec: new400,
+                          swimPoolPace100mSec: css.cssPace100mSec,
+                          customPaceZonesSwim: undefined,
+                        });
+                        const offsets = [
+                          'CSS +15s & slower',
+                          'CSS +8 to +15s',
+                          'CSS +2 to +8s',
+                          'CSS -2 to +2s',
+                          '< CSS -2s (sprint)',
+                        ];
+                        setPaceZonesSwimState(
+                          updatedZones.map((z, i) => ({
+                            zone: z.zone,
+                            name: z.name,
+                            offsetFormula: offsets[i] || '',
+                            minPaceStr: formatSecondsToMinSec(z.minPaceSec),
+                            maxPaceStr: formatSecondsToMinSec(z.maxPaceSec),
+                            color: z.color,
+                            description: z.description,
+                          }))
+                        );
+                      }
+                    }}
+                  />
+
+                  <div className="flex items-center justify-between pt-0.5">
+                    <span
+                      className={`text-[11px] font-semibold ${
+                        theme === 'light' ? 'text-slate-700' : 'text-slate-400'
+                      }`}
+                    >
+                      {t400} seconds
+                    </span>
+                    <span className="text-[11px] font-mono text-slate-400">
+                      {formatSecondsToMinSec(Math.round(t400 / 4))} /100m avg
+                    </span>
                   </div>
-                  <span className="text-[11px] text-slate-500">{t400} seconds</span>
                 </div>
               </div>
 
-              {/* Live CSS Banner */}
-              <div className="p-3.5 rounded-2xl bg-sky-500/10 border border-sky-500/30 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-xl bg-sky-500/20 text-sky-400 flex items-center justify-center font-black text-xs">
+              {/* Live Dual CSS Banner */}
+              <div
+                className={`p-3.5 sm:p-4 rounded-2xl border flex items-center justify-between gap-3 ${
+                  theme === 'light'
+                    ? 'bg-sky-50/80 border-sky-300/80'
+                    : 'bg-sky-500/10 border-sky-500/30'
+                }`}
+              >
+                <div className="flex items-center gap-3">
+                  <div
+                    className={`w-10 h-10 rounded-xl flex items-center justify-center font-black text-xs border ${
+                      theme === 'light'
+                        ? 'bg-sky-200/70 text-sky-800 border-sky-300'
+                        : 'bg-sky-500/20 text-sky-400 border-sky-500/30'
+                    }`}
+                  >
                     CSS
                   </div>
                   <div>
-                    <span className="text-xs font-black text-sky-300 block">Critical Swim Speed (Derived)</span>
-                    <span className="text-[11px] text-slate-400">
-                      Speed: {liveCss.cssMps} m/s
+                    <span
+                      className={`text-xs sm:text-sm font-black block ${
+                        theme === 'light' ? 'text-sky-600' : 'text-sky-300'
+                      }`}
+                    >
+                      Derived Pool CSS &amp; Active OW CSS
+                    </span>
+                    <span
+                      className={`text-[11px] sm:text-xs font-medium ${
+                        theme === 'light' ? 'text-slate-700' : 'text-slate-400'
+                      }`}
+                    >
+                      Pool Speed: {(100 / Math.max(1, parseMinSecToSeconds(swimPoolPaceStr, liveCss.cssPace100mSec))).toFixed(3)} m/s · OW CSS: {swimOpenWaterPaceStr}/100m
                     </span>
                   </div>
                 </div>
 
                 <div className="text-right">
-                  <span className="text-base sm:text-lg font-black font-mono text-sky-300">
-                    {liveCss.cssPaceFormatted}
+                  <span
+                    className={`text-lg sm:text-xl font-black font-mono ${
+                      theme === 'light' ? 'text-sky-600' : 'text-sky-300'
+                    }`}
+                  >
+                    {swimPoolPaceStr}/100m
                   </span>
-                  <span className="text-[10px] text-slate-500 block font-mono">/100m threshold</span>
+                  <span
+                    className={`text-[10px] sm:text-[11px] block font-medium ${
+                      theme === 'light' ? 'text-slate-600' : 'text-slate-500'
+                    }`}
+                  >
+                    Pool CSS /100m
+                  </span>
                 </div>
               </div>
 
-              {/* Individual Sport Paces */}
-              <div className="grid grid-cols-2 gap-2 sm:gap-3">
-                <div className="p-2.5 sm:p-3.5 rounded-2xl bg-slate-950 border border-slate-800 flex flex-col gap-1.5">
+              {/* Dual CSS Paces: Regular CSS (Pool) & OW CSS (Open Water) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3.5">
+                <div
+                  className={`p-3.5 sm:p-4 rounded-2xl border flex flex-col justify-between gap-2.5 ${
+                    theme === 'light'
+                      ? 'bg-white border-slate-200 shadow-xs'
+                      : 'bg-slate-950 border-slate-800'
+                  }`}
+                >
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-semibold text-sky-300">Pool Pace</label>
-                    <span className="text-[10px] text-slate-500">Default</span>
+                    <label
+                      className={`text-xs sm:text-sm font-bold ${
+                        theme === 'light' ? 'text-sky-600' : 'text-sky-400'
+                      }`}
+                    >
+                      Regular CSS (Pool)
+                    </label>
+                    <span className="text-[10px] sm:text-[11px] text-slate-400">
+                      Pool sTSS &amp; Pool Tri
+                    </span>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      placeholder="1:30"
-                      value={swimPoolPaceStr}
-                      onChange={(e) => setSwimPoolPaceStr(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 sm:px-3 sm:py-2 text-sm font-bold font-mono text-white focus:outline-none focus:border-amber-400"
-                    />
-                    <span className="text-xs text-slate-400 font-mono whitespace-nowrap">/100m</span>
-                  </div>
+                  <MinSecBoxInput
+                    valueStr={swimPoolPaceStr}
+                    defaultSec={96}
+                    unitSuffix="/100m"
+                    theme={theme}
+                    accentColor="sky"
+                    ariaLabelPrefix="Regular CSS Pool"
+                    onChange={(val) => {
+                      setSwimPoolPaceStr(val);
+                      const poolSec = parseMinSecToSeconds(val, 96);
+                      if (poolSec > 0) {
+                        const updatedZones = getAthleteSwimPaceZones({
+                          ...profile,
+                          swimPoolPace100mSec: poolSec,
+                          customPaceZonesSwim: undefined,
+                        });
+                        const offsets = [
+                          'CSS +15s & slower',
+                          'CSS +8 to +15s',
+                          'CSS +2 to +8s',
+                          'CSS -2 to +2s',
+                          '< CSS -2s (sprint)',
+                        ];
+                        setPaceZonesSwimState(
+                          updatedZones.map((z, i) => ({
+                            zone: z.zone,
+                            name: z.name,
+                            offsetFormula: offsets[i] || '',
+                            minPaceStr: formatSecondsToMinSec(z.minPaceSec),
+                            maxPaceStr: formatSecondsToMinSec(z.maxPaceSec),
+                            color: z.color,
+                            description: z.description,
+                          }))
+                        );
+                      }
+                    }}
+                  />
                 </div>
 
-                <div className="p-2.5 sm:p-3.5 rounded-2xl bg-slate-950 border border-slate-800 flex flex-col gap-1.5">
+                <div
+                  className={`p-3.5 sm:p-4 rounded-2xl border flex flex-col justify-between gap-2.5 ${
+                    theme === 'light'
+                      ? 'bg-white border-slate-200 shadow-xs'
+                      : 'bg-slate-950 border-slate-800'
+                  }`}
+                >
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-semibold text-sky-300">Open Water</label>
-                    <span className="text-[10px] text-slate-500">Default</span>
+                    <label
+                      className={`text-xs sm:text-sm font-bold ${
+                        theme === 'light' ? 'text-sky-600' : 'text-sky-400'
+                      }`}
+                    >
+                      OW CSS (Open Water)
+                    </label>
+                    <span className="text-[10px] sm:text-[11px] text-slate-400">
+                      OW sTSS &amp; OW Races
+                    </span>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      placeholder="1:38"
-                      value={swimOpenWaterPaceStr}
-                      onChange={(e) => setSwimOpenWaterPaceStr(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 sm:px-3 sm:py-2 text-sm font-bold font-mono text-white focus:outline-none focus:border-amber-400"
-                    />
-                    <span className="text-xs text-slate-400 font-mono whitespace-nowrap">/100m</span>
-                  </div>
+                  <MinSecBoxInput
+                    valueStr={swimOpenWaterPaceStr}
+                    defaultSec={105}
+                    unitSuffix="/100m"
+                    theme={theme}
+                    accentColor="sky"
+                    ariaLabelPrefix="OW CSS Open Water"
+                    onChange={(val) => setSwimOpenWaterPaceStr(val)}
+                  />
                 </div>
               </div>
 
@@ -3475,19 +4673,25 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
 
                       <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-auto font-mono">
                         <span className="text-[10px] text-slate-500 uppercase">Fast:</span>
-                        <input
-                          type="text"
-                          value={z.minPaceStr}
-                          onChange={(e) => handleUpdatePaceZoneSwim(z.zone, 'minPaceStr', e.target.value)}
-                          className="w-16 bg-slate-950 border border-slate-700 rounded-lg px-1.5 py-1 text-xs font-bold text-white text-center focus:outline-none focus:border-sky-400"
+                        <MinSecBoxInput
+                          valueStr={z.minPaceStr}
+                          defaultSec={90}
+                          size="sm"
+                          theme={theme}
+                          accentColor="sky"
+                          ariaLabelPrefix={`Swim Zone ${z.zone} Fast`}
+                          onChange={(val) => handleUpdatePaceZoneSwim(z.zone, 'minPaceStr', val)}
                         />
                         <span className="text-slate-500 text-xs">to</span>
                         <span className="text-[10px] text-slate-500 uppercase">Slow:</span>
-                        <input
-                          type="text"
-                          value={z.maxPaceStr}
-                          onChange={(e) => handleUpdatePaceZoneSwim(z.zone, 'maxPaceStr', e.target.value)}
-                          className="w-16 bg-slate-950 border border-slate-700 rounded-lg px-1.5 py-1 text-xs font-bold text-white text-center focus:outline-none focus:border-sky-400"
+                        <MinSecBoxInput
+                          valueStr={z.maxPaceStr}
+                          defaultSec={105}
+                          size="sm"
+                          theme={theme}
+                          accentColor="sky"
+                          ariaLabelPrefix={`Swim Zone ${z.zone} Slow`}
+                          onChange={(val) => handleUpdatePaceZoneSwim(z.zone, 'maxPaceStr', val)}
                         />
                         <span className="text-slate-400 text-xs font-mono ml-0.5">/100m</span>
                       </div>
@@ -3646,7 +4850,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
               <div className="grid grid-cols-2 gap-2 sm:gap-3">
                 <div className="p-2.5 sm:p-3.5 rounded-2xl bg-slate-950 border border-slate-800 flex flex-col gap-1.5">
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-semibold text-amber-300">Bike FTP</label>
+                    <label className="text-xs font-semibold text-orange-300">Bike FTP</label>
                     <span className="text-[10px] text-slate-500">1h power</span>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -3656,7 +4860,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                       max="600"
                       value={bikeFtp}
                       onChange={(e) => setBikeFtp(Number(e.target.value))}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 sm:px-3 sm:py-2 text-sm font-bold font-mono text-white focus:outline-none focus:border-amber-400"
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 sm:px-3 sm:py-2 text-sm font-bold font-mono text-white focus:outline-none focus:border-orange-400"
                     />
                     <span className="text-xs text-slate-500 font-mono">W</span>
                   </div>
@@ -4144,49 +5348,71 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
           {activeTab === 'running' && (
             <div className="space-y-4">
               <div className="p-3 rounded-2xl bg-slate-950/80 border border-slate-800 text-xs text-slate-300 flex items-start gap-2.5">
-                <Footprints className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <Footprints className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
                 <p>
                   Set distinct threshold paces (Functional Threshold Pace) for <strong>outdoor running</strong> and <strong>treadmill running</strong>.
                   Treadmill runs with trainer mode use your treadmill pace for accurate Running TSS (rTSS).
                 </p>
               </div>
 
-              <div className="grid grid-cols-2 gap-2 sm:gap-3">
-                <div className="p-2.5 sm:p-3.5 rounded-2xl bg-slate-950 border border-slate-800 flex flex-col gap-1.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3.5">
+                <div
+                  className={`p-3.5 sm:p-4 rounded-2xl border flex flex-col justify-between gap-2.5 ${
+                    theme === 'light'
+                      ? 'bg-white border-slate-200 shadow-xs'
+                      : 'bg-slate-950 border-slate-800'
+                  }`}
+                >
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-semibold text-amber-300">Outdoor Pace</label>
-                    <span className="text-[10px] text-slate-500">10k / 1h</span>
+                    <label
+                      className={`text-xs sm:text-sm font-bold ${
+                        theme === 'light' ? 'text-rose-600' : 'text-rose-300'
+                      }`}
+                    >
+                      Outdoor Pace
+                    </label>
+                    <span className="text-[10px] sm:text-[11px] text-slate-500">10k / 1h</span>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      placeholder="3:52"
-                      value={paceOutdoorStr}
-                      onChange={(e) => setPaceOutdoorStr(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 sm:px-3 sm:py-2 text-sm font-bold font-mono text-white focus:outline-none focus:border-amber-400"
-                    />
-                    <span className="text-xs text-slate-400 font-mono whitespace-nowrap">/km</span>
-                  </div>
+                  <MinSecBoxInput
+                    valueStr={paceOutdoorStr}
+                    defaultSec={232}
+                    unitSuffix="/km"
+                    theme={theme}
+                    accentColor="rose"
+                    ariaLabelPrefix="Outdoor Pace"
+                    onChange={(val) => setPaceOutdoorStr(val)}
+                  />
                   <span className="text-[11px] text-slate-500">
                     ~{(3600 / parseMinSecToSeconds(paceOutdoorStr, 232)).toFixed(1)} km/h
                   </span>
                 </div>
 
-                <div className="p-2.5 sm:p-3.5 rounded-2xl bg-slate-950 border border-slate-800 flex flex-col gap-1.5">
+                <div
+                  className={`p-3.5 sm:p-4 rounded-2xl border flex flex-col justify-between gap-2.5 ${
+                    theme === 'light'
+                      ? 'bg-white border-slate-200 shadow-xs'
+                      : 'bg-slate-950 border-slate-800'
+                  }`}
+                >
                   <div className="flex items-center justify-between">
-                    <label className="text-xs font-semibold text-amber-300">Treadmill Pace</label>
-                    <span className="text-[10px] text-slate-500">Indoor</span>
+                    <label
+                      className={`text-xs sm:text-sm font-bold ${
+                        theme === 'light' ? 'text-rose-600' : 'text-rose-300'
+                      }`}
+                    >
+                      Treadmill Pace
+                    </label>
+                    <span className="text-[10px] sm:text-[11px] text-slate-500">Indoor</span>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      placeholder="4:45"
-                      value={paceTreadmillStr}
-                      onChange={(e) => setPaceTreadmillStr(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 sm:px-3 sm:py-2 text-sm font-bold font-mono text-white focus:outline-none focus:border-amber-400"
-                    />
-                    <span className="text-xs text-slate-400 font-mono whitespace-nowrap">/km</span>
-                  </div>
+                  <MinSecBoxInput
+                    valueStr={paceTreadmillStr}
+                    defaultSec={228}
+                    unitSuffix="/km"
+                    theme={theme}
+                    accentColor="rose"
+                    ariaLabelPrefix="Treadmill Pace"
+                    onChange={(val) => setPaceTreadmillStr(val)}
+                  />
                   <span className="text-[11px] text-slate-500">
                     ~{(3600 / parseMinSecToSeconds(paceTreadmillStr, 228)).toFixed(1)} km/h
                   </span>
@@ -4205,7 +5431,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                     max="220"
                     value={thresholdHeartRateRun}
                     onChange={(e) => setThresholdHeartRateRun(Number(e.target.value))}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-sm font-bold font-mono text-white focus:outline-none focus:border-amber-400"
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-sm font-bold font-mono text-white focus:outline-none focus:border-rose-400"
                   />
                   <span className="text-xs text-slate-500 font-mono">bpm</span>
                 </div>
@@ -4218,7 +5444,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
               <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <Footprints className="w-4 h-4 text-amber-400" />
+                    <Footprints className="w-4 h-4 text-rose-400" />
                     <div>
                       <span className="text-xs font-bold text-white uppercase tracking-wider block">
                         Running HR Zones ({isRunHrCustom ? 'Custom Model' : 'Joe Friel Model'})
@@ -4234,7 +5460,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                     className="px-2.5 py-1 rounded-xl text-[11px] font-bold bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-300 hover:text-white border border-slate-700 transition-all flex items-center gap-1.5 cursor-pointer shadow-xs"
                     title="Reset Running HR Zones to default Joe Friel model"
                   >
-                    <RotateCcw className="w-3 h-3 text-amber-400" />
+                    <RotateCcw className="w-3 h-3 text-rose-400" />
                     <span>Reset Model</span>
                   </button>
                 </div>
@@ -4266,7 +5492,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                           type="number"
                           value={z.minHrStr}
                           onChange={(e) => handleUpdateHrZoneRun(z.zone, 'minHrStr', e.target.value)}
-                          className="w-16 bg-slate-950 border border-slate-700 rounded-lg px-1.5 py-1 text-xs font-bold text-white text-center focus:outline-none focus:border-amber-400"
+                          className="w-16 bg-slate-950 border border-slate-700 rounded-lg px-1.5 py-1 text-xs font-bold text-white text-center focus:outline-none focus:border-rose-400"
                         />
                         <span className="text-slate-500 text-xs">to</span>
                         <span className="text-[10px] text-slate-500 uppercase">Max:</span>
@@ -4274,7 +5500,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                           type="number"
                           value={z.maxHrStr}
                           onChange={(e) => handleUpdateHrZoneRun(z.zone, 'maxHrStr', e.target.value)}
-                          className="w-16 bg-slate-950 border border-slate-700 rounded-lg px-1.5 py-1 text-xs font-bold text-white text-center focus:outline-none focus:border-amber-400"
+                          className="w-16 bg-slate-950 border border-slate-700 rounded-lg px-1.5 py-1 text-xs font-bold text-white text-center focus:outline-none focus:border-rose-400"
                         />
                         <span className="text-slate-400 text-xs font-mono ml-0.5">bpm</span>
                       </div>
@@ -4287,7 +5513,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
               <div className="p-3.5 rounded-2xl bg-slate-950 border border-slate-800 space-y-2.5">
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <div className="flex items-center gap-2">
-                    <Footprints className="w-4 h-4 text-emerald-400" />
+                    <Footprints className="w-4 h-4 text-rose-400" />
                     <div>
                       <span className="text-xs font-bold text-white uppercase tracking-wider block">
                         Running Pace Zones ({runPaceZoneTab === 'outside' ? 'Outside' : 'Treadmill'})
@@ -4306,7 +5532,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                         onClick={() => setRunPaceZoneTab('outside')}
                         className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
                           runPaceZoneTab === 'outside'
-                            ? 'bg-amber-500 text-slate-950 shadow-xs'
+                            ? 'bg-rose-500 text-white shadow-xs'
                             : 'text-slate-400 hover:text-white'
                         }`}
                       >
@@ -4317,7 +5543,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                         onClick={() => setRunPaceZoneTab('treadmill')}
                         className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
                           runPaceZoneTab === 'treadmill'
-                            ? 'bg-amber-500 text-slate-950 shadow-xs'
+                            ? 'bg-rose-500 text-white shadow-xs'
                             : 'text-slate-400 hover:text-white'
                         }`}
                       >
@@ -4331,7 +5557,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                       className="px-2.5 py-1 rounded-xl text-[11px] font-bold bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-300 hover:text-white border border-slate-700 transition-all flex items-center gap-1.5 cursor-pointer shadow-xs"
                       title="Reset Running Pace Zones to default model"
                     >
-                      <RotateCcw className="w-3 h-3 text-amber-400" />
+                      <RotateCcw className="w-3 h-3 text-rose-400" />
                       <span>Reset Model</span>
                     </button>
                   </div>
@@ -4364,21 +5590,25 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
 
                       <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-auto font-mono">
                         <span className="text-[10px] text-slate-500 uppercase">Fast:</span>
-                        <input
-                          type="text"
-                          value={z.minPaceStr}
-                          onChange={(e) => handleUpdatePaceZone(z.zone, 'minPaceStr', e.target.value)}
-                          placeholder="3:30"
-                          className="w-16 bg-slate-950 border border-slate-700 rounded-lg px-1.5 py-1 text-xs font-bold text-white text-center focus:outline-none focus:border-amber-400"
+                        <MinSecBoxInput
+                          valueStr={z.minPaceStr}
+                          defaultSec={210}
+                          size="sm"
+                          theme={theme}
+                          accentColor="rose"
+                          ariaLabelPrefix={`Run Zone ${z.zone} Fast`}
+                          onChange={(val) => handleUpdatePaceZone(z.zone, 'minPaceStr', val)}
                         />
                         <span className="text-slate-500 text-xs">to</span>
                         <span className="text-[10px] text-slate-500 uppercase">Slow:</span>
-                        <input
-                          type="text"
-                          value={z.maxPaceStr}
-                          onChange={(e) => handleUpdatePaceZone(z.zone, 'maxPaceStr', e.target.value)}
-                          placeholder="4:15"
-                          className="w-16 bg-slate-950 border border-slate-700 rounded-lg px-1.5 py-1 text-xs font-bold text-white text-center focus:outline-none focus:border-amber-400"
+                        <MinSecBoxInput
+                          valueStr={z.maxPaceStr}
+                          defaultSec={240}
+                          size="sm"
+                          theme={theme}
+                          accentColor="rose"
+                          ariaLabelPrefix={`Run Zone ${z.zone} Slow`}
+                          onChange={(val) => handleUpdatePaceZone(z.zone, 'maxPaceStr', val)}
                         />
                         <span className="text-slate-400 text-xs font-mono ml-0.5">/km</span>
                       </div>

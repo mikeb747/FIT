@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import {
   Trophy,
   Target,
@@ -34,9 +34,13 @@ import {
   TRIATHLON_DISTANCE_PRESETS,
   BIKE_DISTANCE_PRESETS,
   SWIM_DISTANCE_PRESETS,
+  TAPER_DURATION_OPTIONS,
+  getGoalTaperDays,
+  formatTaperDuration,
 } from '../types/goals';
 import { AthleteProfile } from '../types/athlete';
 import { resetAthleteGoalsToDefaults } from '../utils/goalsStorage';
+import { computePriorityAwareRacePacing } from '../utils/racePaceEngine';
 
 interface GoalsTabProps {
   goals: TrainingGoal[];
@@ -88,11 +92,170 @@ function formatSwimPace100m(secondsPer100m: number): string {
   return `${min}:${sec.toString().padStart(2, '0')}`;
 }
 
-function getCountdownInfo(eventDateStr: string, isLight: boolean): {
+export function getGoalTotalDistanceKm(goal: TrainingGoal): number {
+  if (goal.eventType === 'triathlon' && goal.triathlonSplits) {
+    const swimKm = (goal.triathlonSplits.swimDistanceMeters || 0) / 1000;
+    const bikeKm = goal.triathlonSplits.bikeDistanceKm || 0;
+    const runKm = goal.triathlonSplits.runDistanceKm || 0;
+    const sumKm = Number((swimKm + bikeKm + runKm).toFixed(2));
+    if (sumKm > 0) return sumKm;
+  }
+  if (goal.eventType === 'swim' && goal.swimDistanceMeters && goal.swimDistanceMeters > 0) {
+    return Number((goal.swimDistanceMeters / 1000).toFixed(2));
+  }
+  return Number((goal.totalDistanceKm || 0).toFixed(2));
+}
+
+export function formatGoalDistanceBadge(goal: TrainingGoal): string {
+  const preset = goal.distancePreset?.trim();
+  if (preset && preset.toLowerCase() !== 'custom') {
+    return preset;
+  }
+  const distKm = getGoalTotalDistanceKm(goal);
+  if (distKm > 0) {
+    return `${distKm}km`;
+  }
+  return '';
+}
+
+const GoalMinSecInput: React.FC<{
+  totalSeconds: number;
+  onChangeSeconds: (newTotalSec: number) => void;
+  unitSuffix?: string;
+  isLight?: boolean;
+}> = ({ totalSeconds, onChangeSeconds, unitSuffix, isLight = false }) => {
+  const safeTotal = Math.max(0, Math.round(totalSeconds || 0));
+  const mins = Math.floor(safeTotal / 60);
+  const secs = safeTotal % 60;
+
+  const [minDraft, setMinDraft] = useState<string | null>(null);
+  const [secDraft, setSecDraft] = useState<string | null>(null);
+  const justFocusedMinRef = useRef(false);
+  const justFocusedSecRef = useRef(false);
+
+  const commit = (newMin: number, newSec: number) => {
+    const clampedMin = Math.max(0, Math.min(999, Math.round(newMin) || 0));
+    const clampedSec = Math.max(0, Math.min(59, Math.round(newSec) || 0));
+    onChangeSeconds(clampedMin * 60 + clampedSec);
+  };
+
+  const boxClass = `w-14 h-10 rounded-xl font-mono text-sm font-bold text-center focus:outline-none border transition-all focus:border-amber-500 ${
+    isLight
+      ? 'bg-slate-100 border-slate-300 text-slate-900 focus:bg-white'
+      : 'bg-slate-950 border-slate-800 text-white'
+  }`;
+
+  return (
+    <div className="flex items-center gap-1.5">
+      <div className="flex flex-col items-center gap-0.5">
+        <input
+          type="text"
+          inputMode="numeric"
+          pattern="[0-9]*"
+          value={minDraft !== null ? minDraft : String(mins).padStart(2, '0')}
+          onFocus={(e) => {
+            justFocusedMinRef.current = true;
+            setMinDraft(String(mins).padStart(2, '0'));
+            e.currentTarget.select();
+          }}
+          onMouseUp={(e) => {
+            if (justFocusedMinRef.current) {
+              e.preventDefault();
+              justFocusedMinRef.current = false;
+            }
+          }}
+          onChange={(e) => {
+            const digits = e.target.value.replace(/[^0-9]/g, '');
+            const raw =
+              digits.length > 3
+                ? digits.startsWith('0')
+                  ? digits.slice(1, 4)
+                  : digits.slice(-3)
+                : digits;
+            setMinDraft(raw);
+            const nextMin = raw === '' ? 0 : parseInt(raw, 10) || 0;
+            commit(nextMin, secs);
+          }}
+          onBlur={() => {
+            if (minDraft !== null) {
+              const parsedMin = minDraft === '' ? 0 : parseInt(minDraft, 10) || 0;
+              setMinDraft(null);
+              if (parsedMin !== mins) {
+                commit(parsedMin, secs);
+              }
+            }
+          }}
+          className={boxClass}
+        />
+        <span className={`text-[9px] font-medium ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+          Minute
+        </span>
+      </div>
+      <span className={`text-base font-black pb-3.5 ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
+        :
+      </span>
+      <div className="flex flex-col items-center gap-0.5">
+        <input
+          type="text"
+          inputMode="numeric"
+          pattern="[0-9]*"
+          value={secDraft !== null ? secDraft : String(secs).padStart(2, '0')}
+          onFocus={(e) => {
+            justFocusedSecRef.current = true;
+            setSecDraft(String(secs).padStart(2, '0'));
+            e.currentTarget.select();
+          }}
+          onMouseUp={(e) => {
+            if (justFocusedSecRef.current) {
+              e.preventDefault();
+              justFocusedSecRef.current = false;
+            }
+          }}
+          onChange={(e) => {
+            const digits = e.target.value.replace(/[^0-9]/g, '');
+            let raw = digits;
+            if (digits.length > 2) {
+              const candidate = digits.startsWith('0') ? digits.slice(1, 3) : digits.slice(-2);
+              raw = parseInt(candidate, 10) > 59 ? digits.slice(-1) : candidate;
+            }
+            setSecDraft(raw);
+            const nextSec = raw === '' ? 0 : Math.min(59, parseInt(raw, 10) || 0);
+            commit(mins, nextSec);
+          }}
+          onBlur={() => {
+            if (secDraft !== null) {
+              const parsedSec = secDraft === '' ? 0 : Math.min(59, parseInt(secDraft, 10) || 0);
+              setSecDraft(null);
+              if (parsedSec !== secs) {
+                commit(mins, parsedSec);
+              }
+            }
+          }}
+          className={boxClass}
+        />
+        <span className={`text-[9px] font-medium ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+          Second
+        </span>
+      </div>
+      {unitSuffix && (
+        <span className={`text-xs font-mono pb-3.5 ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+          {unitSuffix}
+        </span>
+      )}
+    </div>
+  );
+};
+
+function getCountdownInfo(
+  eventDateStr: string,
+  isLight: boolean,
+  taperDays: number = 14
+): {
   days: number;
   weeks: number;
   isPast: boolean;
   label: string;
+  taperStartLabel: string;
   phase: { name: string; color: string; desc: string };
 } {
   if (!eventDateStr) {
@@ -101,6 +264,7 @@ function getCountdownInfo(eventDateStr: string, isLight: boolean): {
       weeks: 0,
       isPast: false,
       label: 'Date TBD',
+      taperStartLabel: 'TBD',
       phase: {
         name: 'Planning',
         color: isLight ? 'text-slate-600 bg-slate-100 border-slate-300' : 'text-slate-400 bg-slate-800 border-slate-700',
@@ -111,13 +275,30 @@ function getCountdownInfo(eventDateStr: string, isLight: boolean): {
 
   const today = new Date();
   today.setHours(0, 0, 0, 0);
-  const eventDate = new Date(eventDateStr);
+  const isoParts = eventDateStr.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const eventDate = isoParts
+    ? new Date(Number(isoParts[1]), Number(isoParts[2]) - 1, Number(isoParts[3]))
+    : new Date(eventDateStr);
   eventDate.setHours(0, 0, 0, 0);
 
+  const taperStartDate = new Date(eventDate);
+  taperStartDate.setDate(taperStartDate.getDate() - Math.max(1, taperDays));
+  const taperStartLabel = taperStartDate.toLocaleDateString('en-GB', {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+  });
+
   const diffMs = eventDate.getTime() - today.getTime();
-  const days = Math.round(diffMs / (1000 * 60 * 60 * 24));
-  const weeks = Math.round(days / 7);
-  const isPast = days < 0;
+  const calendarDays = Math.round(diffMs / (1000 * 60 * 60 * 24));
+  const isPast = calendarDays < 0;
+  // For exact week multiples (e.g. Sunday to Sunday), preserve exact N weeks 0 days;
+  // for non-multiple days (e.g. Sunday to Saturday), count full weeks + full days in between before race day.
+  const effectiveDays =
+    calendarDays > 0 && calendarDays % 7 !== 0 ? calendarDays - 1 : calendarDays;
+  const days = effectiveDays;
+  const weeks = isPast ? 0 : Math.floor(effectiveDays / 7);
+  const remDays = isPast ? 0 : effectiveDays % 7;
 
   let phase = {
     name: 'Base Phase',
@@ -131,6 +312,12 @@ function getCountdownInfo(eventDateStr: string, isLight: boolean): {
       color: isLight ? 'text-slate-600 bg-slate-100 border-slate-300' : 'text-slate-400 bg-slate-800 border-slate-700',
       desc: 'Post-event recovery & review',
     };
+  } else if (calendarDays <= taperDays) {
+    phase = {
+      name: 'Taper Phase',
+      color: isLight ? 'text-emerald-700 bg-emerald-50 border-emerald-200' : 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30',
+      desc: `Freshness, glycogen storage & ${formatTaperDuration(taperDays)} race taper`,
+    };
   } else if (weeks > 16) {
     phase = {
       name: 'Base Phase',
@@ -143,34 +330,28 @@ function getCountdownInfo(eventDateStr: string, isLight: boolean): {
       color: isLight ? 'text-amber-800 bg-amber-50 border-amber-200' : 'text-amber-400 bg-amber-500/10 border-amber-500/30',
       desc: 'Threshold power & race-pace endurance',
     };
-  } else if (weeks >= 3) {
+  } else {
     phase = {
       name: 'Peak Phase',
       color: isLight ? 'text-rose-700 bg-rose-50 border-rose-200' : 'text-rose-400 bg-rose-500/10 border-rose-500/30',
       desc: 'Race simulations & high-intensity tuning',
     };
-  } else {
-    phase = {
-      name: 'Taper Phase',
-      color: isLight ? 'text-emerald-700 bg-emerald-50 border-emerald-200' : 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30',
-      desc: 'Freshness, glycogen storage & recovery',
-    };
   }
 
   let label = '';
   if (isPast) {
-    label = `${Math.abs(days)}d ago`;
-  } else if (days === 0) {
+    label = `${Math.abs(calendarDays)}d ago`;
+  } else if (calendarDays === 0) {
     label = 'Race Day!';
-  } else if (days === 1) {
+  } else if (calendarDays === 1) {
     label = 'Tomorrow!';
-  } else if (days < 14) {
-    label = `${days} days to go`;
+  } else if (calendarDays < 14) {
+    label = `${effectiveDays} days to go`;
   } else {
-    label = `${weeks}w ${days % 7}d left`;
+    label = `${weeks}w ${remDays}d left`;
   }
 
-  return { days, weeks, isPast, label, phase };
+  return { days, weeks, isPast, label, taperStartLabel, phase };
 }
 
 export const GoalsTab: React.FC<GoalsTabProps> = ({ goals, onChangeGoals, profile, theme = 'dark' }) => {
@@ -309,6 +490,11 @@ export const GoalsTab: React.FC<GoalsTabProps> = ({ goals, onChangeGoals, profil
     onChangeGoals(updated);
   };
 
+  const handleSetGoalTaperDays = (goalId: string, taperDays: number) => {
+    const updated = goals.map((g) => (g.id === goalId ? { ...g, taperDays } : g));
+    onChangeGoals(updated);
+  };
+
   const filteredGoals = useMemo(() => {
     const list = goals.filter((g) => {
       if (filterPriority === 'A' || filterPriority === 'B' || filterPriority === 'C') {
@@ -413,7 +599,8 @@ export const GoalsTab: React.FC<GoalsTabProps> = ({ goals, onChangeGoals, profil
         <div className="space-y-3">
           {filteredGoals.map((goal) => {
             const isExpanded = expandedGoalIds.includes(goal.id);
-            const countdown = getCountdownInfo(goal.eventDate, isLight);
+            const goalTaperDays = getGoalTaperDays(goal);
+            const countdown = getCountdownInfo(goal.eventDate, isLight, goalTaperDays);
             const completedCount = goal.milestones.filter((m) => m.isCompleted).length;
             const milestonePct =
               goal.milestones.length > 0
@@ -477,13 +664,13 @@ export const GoalsTab: React.FC<GoalsTabProps> = ({ goals, onChangeGoals, profil
                         }`}>
                           {goal.name}
                         </span>
-                        <span className={`text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full border ${
+                        <span className={`text-[10px] font-bold tracking-wider px-2 py-0.5 rounded-full border ${
                           isLight
                             ? 'bg-slate-100 text-slate-700 border-slate-200'
                             : 'bg-slate-800 text-slate-300 border-slate-700'
                         }`}>
-                          {goal.eventType}
-                          {goal.distancePreset ? ` • ${goal.distancePreset}` : ''}
+                          <span className="capitalize">{goal.eventType}</span>
+                          {formatGoalDistanceBadge(goal) ? ` • ${formatGoalDistanceBadge(goal)}` : ''}
                         </span>
                         {goal.status === 'completed' && (
                           <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
@@ -515,6 +702,16 @@ export const GoalsTab: React.FC<GoalsTabProps> = ({ goals, onChangeGoals, profil
                         >
                           {countdown.label} ({countdown.phase.name})
                         </span>
+                        <span
+                          className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border ${
+                            isLight
+                              ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                              : 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                          }`}
+                          title={`Taper starts ${countdown.taperStartLabel}`}
+                        >
+                          Taper: {formatTaperDuration(goalTaperDays)}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -528,7 +725,7 @@ export const GoalsTab: React.FC<GoalsTabProps> = ({ goals, onChangeGoals, profil
                         {formatDurationHms(goal.totalTargetTimeSec)}
                       </span>
                       <span className={`text-[10px] font-medium ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
-                        {goal.totalDistanceKm > 0 ? `${goal.totalDistanceKm}km` : 'Goal'}
+                        {getGoalTotalDistanceKm(goal) > 0 ? `${getGoalTotalDistanceKm(goal)}km` : 'Goal'}
                       </span>
                     </div>
                     <button
@@ -570,6 +767,48 @@ export const GoalsTab: React.FC<GoalsTabProps> = ({ goals, onChangeGoals, profil
                         }`}>
                           {countdown.phase.desc}
                         </span>
+                      </div>
+
+                      {/* Race Taper Time Selector */}
+                      <div
+                        className={`p-2.5 rounded-xl border space-y-1.5 ${
+                          isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-950/60 border-slate-800'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className={`text-[11px] font-bold flex items-center gap-1.5 ${isLight ? 'text-slate-800' : 'text-slate-200'}`}>
+                            <Clock className="w-3.5 h-3.5 text-amber-500" />
+                            Race Taper Time
+                          </span>
+                          <span className={`text-[10px] font-mono ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+                            Taper starts:{' '}
+                            <strong className={isLight ? 'text-slate-800' : 'text-amber-400'}>
+                              {countdown.taperStartLabel}
+                            </strong>{' '}
+                            ({formatTaperDuration(goalTaperDays)} before race)
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {TAPER_DURATION_OPTIONS.map((opt) => {
+                            const isSelected = goalTaperDays === opt.days;
+                            return (
+                              <button
+                                key={opt.days}
+                                type="button"
+                                onClick={() => handleSetGoalTaperDays(goal.id, opt.days)}
+                                className={`px-2 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-[#FE9A00] text-slate-950 shadow-xs'
+                                    : isLight
+                                    ? 'bg-white border border-slate-200 text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+                                    : 'bg-slate-900 border border-slate-800 text-slate-400 hover:text-white hover:bg-slate-800'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
 
                       {/* Triathlon Discipline Breakdown or Single Sport Target */}
@@ -661,7 +900,7 @@ export const GoalsTab: React.FC<GoalsTabProps> = ({ goals, onChangeGoals, profil
                               ? 'bg-slate-50 border-slate-200'
                               : 'bg-slate-950/60 border-slate-800'
                           }`}>
-                            <div className="flex items-center justify-center gap-1 text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
+                            <div className="flex items-center justify-center gap-1 text-[11px] font-bold text-rose-600 dark:text-rose-400">
                               <Footprints className="w-3 h-3" />
                               <span>Run</span>
                             </div>
@@ -671,7 +910,7 @@ export const GoalsTab: React.FC<GoalsTabProps> = ({ goals, onChangeGoals, profil
                             <div className={`text-[10px] mt-0.5 ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
                               {goal.triathlonSplits.runDistanceKm}km
                             </div>
-                            <div className="text-[10px] text-emerald-600 dark:text-emerald-300 font-mono mt-0.5">
+                            <div className="text-[10px] text-rose-600 dark:text-rose-300 font-mono mt-0.5">
                               {goal.triathlonSplits.runDistanceKm > 0
                                 ? `${formatPaceMinSec(
                                     goal.triathlonSplits.runTargetTimeSec /
@@ -751,7 +990,9 @@ export const GoalsTab: React.FC<GoalsTabProps> = ({ goals, onChangeGoals, profil
                                 ? `${formatPaceMinSec(profile.thresholdPaceRunOutdoorSec)}/km LTHR`
                                 : goal.eventType === 'bike'
                                 ? `${profile.bikeFtp}W FTP`
-                                : `${formatSwimPace100m(profile.swimPoolPace100mSec)}/100m CSS`}
+                                : goal.swimWaterType === 'pool'
+                                ? `${formatSwimPace100m(profile.swimPoolPace100mSec)}/100m Pool CSS`
+                                : `${formatSwimPace100m(profile.swimOpenWaterPace100mSec || 105)}/100m OW CSS`}
                             </div>
                           </div>
                         </div>
@@ -1002,8 +1243,26 @@ const GoalEditorModal: React.FC<GoalEditorModalProps> = ({ goal, onClose, onSave
         ).toFixed(2)
       );
 
+      const isDistanceField =
+        field === 'swimDistanceMeters' ||
+        field === 'bikeDistanceKm' ||
+        field === 'runDistanceKm';
+
+      let nextPreset = prev.distancePreset;
+      if (isDistanceField) {
+        const matchingPreset = TRIATHLON_DISTANCE_PRESETS.find(
+          (p) =>
+            p.label !== 'Custom' &&
+            p.swimMeters === updatedSplits.swimDistanceMeters &&
+            Math.abs(p.bikeKm - updatedSplits.bikeDistanceKm) < 0.05 &&
+            Math.abs(p.runKm - updatedSplits.runDistanceKm) < 0.05
+        );
+        nextPreset = matchingPreset ? matchingPreset.label : 'Custom';
+      }
+
       return {
         ...prev,
+        distancePreset: nextPreset,
         triathlonSplits: updatedSplits,
         totalTargetTimeSec: totalSec,
         totalDistanceKm: totalKm,
@@ -1025,16 +1284,36 @@ const GoalEditorModal: React.FC<GoalEditorModalProps> = ({ goal, onClose, onSave
           runDistanceKm: 0,
           runTargetTimeSec: 0,
         };
+        const isPool = found.label.includes('Pool');
+        const defaultSwimTime =
+          found.swimMeters === 400
+            ? 394 // 6:34 (tracks closely with CSS pace 1:36 + 2.5% tactical triathlon reserve)
+            : Math.round((found.swimMeters / 100) * 98);
+        const defaultBikeTime = Math.round((found.bikeKm / 35.5) * 3600);
+        const defaultRunTime = Math.round(found.runKm * 240);
+
         const updatedSplits = {
           ...splits,
           swimDistanceMeters: found.swimMeters,
+          swimTargetTimeSec: splits.swimTargetTimeSec > 0 ? splits.swimTargetTimeSec : defaultSwimTime,
           bikeDistanceKm: found.bikeKm,
+          bikeTargetTimeSec: splits.bikeTargetTimeSec > 0 ? splits.bikeTargetTimeSec : defaultBikeTime,
           runDistanceKm: found.runKm,
+          runTargetTimeSec: splits.runTargetTimeSec > 0 ? splits.runTargetTimeSec : defaultRunTime,
         };
+        const totalCalculatedSec =
+          updatedSplits.swimTargetTimeSec +
+          updatedSplits.t1TargetTimeSec +
+          updatedSplits.bikeTargetTimeSec +
+          updatedSplits.t2TargetTimeSec +
+          updatedSplits.runTargetTimeSec;
+
         setDraft((prev) => ({
           ...prev,
           distancePreset: found.label,
           totalDistanceKm: found.totalDistanceKm,
+          swimWaterType: isPool ? 'pool' : 'open_water',
+          totalTargetTimeSec: totalCalculatedSec,
           triathlonSplits: updatedSplits,
         }));
       } else {
@@ -1280,6 +1559,45 @@ const GoalEditorModal: React.FC<GoalEditorModalProps> = ({ goal, onClose, onSave
             </div>
           </div>
 
+          {/* Race Taper Time Selector in Modal */}
+          <div
+            className={`space-y-1.5 p-3 rounded-2xl border ${
+              isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-950/40 border-slate-800'
+            }`}
+          >
+            <div className="flex items-center justify-between">
+              <label className={`text-[11px] font-bold flex items-center gap-1.5 ${isLight ? 'text-slate-800' : 'text-slate-300'}`}>
+                <Clock className="w-3.5 h-3.5 text-amber-500" />
+                Race Taper Time
+              </label>
+              <span className={`text-[10px] font-mono ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+                Selected: <strong className="text-amber-500">{formatTaperDuration(getGoalTaperDays(draft))}</strong>
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {TAPER_DURATION_OPTIONS.map((opt) => {
+                const activeTaper = getGoalTaperDays(draft);
+                const isSelected = activeTaper === opt.days;
+                return (
+                  <button
+                    key={opt.days}
+                    type="button"
+                    onClick={() => setDraft((prev) => ({ ...prev, taperDays: opt.days }))}
+                    className={`px-2.5 py-1.5 rounded-xl font-bold text-xs cursor-pointer transition-all ${
+                      isSelected
+                        ? 'bg-[#FE9A00] text-slate-950 shadow-sm'
+                        : isLight
+                        ? 'bg-white text-slate-700 border border-slate-300 hover:bg-slate-100'
+                        : 'bg-slate-900 text-slate-300 border border-slate-800 hover:bg-slate-800'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Distance Presets */}
           <div className={`space-y-1.5 p-3 rounded-2xl border ${
             isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-950/40 border-slate-800'
@@ -1428,18 +1746,13 @@ const GoalEditorModal: React.FC<GoalEditorModalProps> = ({ goal, onClose, onSave
                   <span className="font-bold text-amber-700 dark:text-amber-300">Transition 1 (T1)</span>
                 </div>
                 <div className="sm:col-span-2">
-                  <label className={`text-[10px] block ${isLight ? 'text-slate-600 font-semibold' : 'text-slate-400'}`}>
-                    T1 Target Time (mm:ss)
+                  <label className={`text-[10px] block mb-1 ${isLight ? 'text-slate-600 font-semibold' : 'text-slate-400'}`}>
+                    T1 Target Time (Minute : Second)
                   </label>
-                  <input
-                    type="text"
-                    defaultValue={formatDurationHms(draft.triathlonSplits.t1TargetTimeSec)}
-                    onBlur={(e) =>
-                      updateTriathlonField('t1TargetTimeSec', parseDurationInput(e.target.value))
-                    }
-                    className={`w-full rounded-lg px-2.5 py-1.5 font-mono text-xs border ${
-                      isLight ? 'bg-slate-50 border-slate-300 text-slate-900' : 'bg-slate-950 border-slate-800 text-white'
-                    }`}
+                  <GoalMinSecInput
+                    totalSeconds={draft.triathlonSplits.t1TargetTimeSec}
+                    onChangeSeconds={(sec) => updateTriathlonField('t1TargetTimeSec', sec)}
+                    isLight={isLight}
                   />
                 </div>
               </div>
@@ -1492,18 +1805,13 @@ const GoalEditorModal: React.FC<GoalEditorModalProps> = ({ goal, onClose, onSave
                   <span className="font-bold text-amber-700 dark:text-amber-300">Transition 2 (T2)</span>
                 </div>
                 <div className="sm:col-span-2">
-                  <label className={`text-[10px] block ${isLight ? 'text-slate-600 font-semibold' : 'text-slate-400'}`}>
-                    T2 Target Time (mm:ss)
+                  <label className={`text-[10px] block mb-1 ${isLight ? 'text-slate-600 font-semibold' : 'text-slate-400'}`}>
+                    T2 Target Time (Minute : Second)
                   </label>
-                  <input
-                    type="text"
-                    defaultValue={formatDurationHms(draft.triathlonSplits.t2TargetTimeSec)}
-                    onBlur={(e) =>
-                      updateTriathlonField('t2TargetTimeSec', parseDurationInput(e.target.value))
-                    }
-                    className={`w-full rounded-lg px-2.5 py-1.5 font-mono text-xs border ${
-                      isLight ? 'bg-slate-50 border-slate-300 text-slate-900' : 'bg-slate-950 border-slate-800 text-white'
-                    }`}
+                  <GoalMinSecInput
+                    totalSeconds={draft.triathlonSplits.t2TargetTimeSec}
+                    onChangeSeconds={(sec) => updateTriathlonField('t2TargetTimeSec', sec)}
+                    isLight={isLight}
                   />
                 </div>
               </div>
@@ -1513,8 +1821,8 @@ const GoalEditorModal: React.FC<GoalEditorModalProps> = ({ goal, onClose, onSave
                 isLight ? 'bg-white border-slate-200' : 'bg-slate-900/60 border-slate-800/80'
               }`}>
                 <div className="flex items-center gap-2">
-                  <Footprints className="w-4 h-4 text-emerald-500" />
-                  <span className="font-bold text-emerald-700 dark:text-emerald-300">Run Discipline</span>
+                  <Footprints className="w-4 h-4 text-rose-500" />
+                  <span className="font-bold text-rose-700 dark:text-rose-300">Run Discipline</span>
                 </div>
                 <div>
                   <label className={`text-[10px] block ${isLight ? 'text-slate-600 font-semibold' : 'text-slate-400'}`}>Distance (km)</label>
@@ -1595,7 +1903,7 @@ const GoalEditorModal: React.FC<GoalEditorModalProps> = ({ goal, onClose, onSave
               <span className={`font-bold flex items-center gap-1.5 border-b pb-2 ${
                 isLight ? 'border-slate-200 text-slate-900' : 'border-slate-800 text-white'
               }`}>
-                <Footprints className="w-4 h-4 text-amber-500" />
+                <Footprints className="w-4 h-4 text-rose-500" />
                 Running Specific Targets
               </span>
 
@@ -1609,8 +1917,12 @@ const GoalEditorModal: React.FC<GoalEditorModalProps> = ({ goal, onClose, onSave
                     onChange={(e) => {
                       const km = Number(e.target.value) || 0;
                       const pace = draft.runTargetPaceSec || 285;
+                      const matchedPreset = RUN_DISTANCE_PRESETS.find(
+                        (p) => p.label !== 'Custom' && Math.abs(p.distanceKm - km) < 0.01
+                      );
                       setDraft({
                         ...draft,
+                        distancePreset: matchedPreset ? matchedPreset.label : 'Custom',
                         totalDistanceKm: km,
                         totalTargetTimeSec: Math.round(km * pace),
                       });
@@ -1624,6 +1936,7 @@ const GoalEditorModal: React.FC<GoalEditorModalProps> = ({ goal, onClose, onSave
                     Target Finish Time (hh:mm:ss)
                   </label>
                   <input
+                    key={`time-${draft.totalTargetTimeSec}`}
                     type="text"
                     defaultValue={formatDurationHms(draft.totalTargetTimeSec)}
                     onBlur={(e) => {
@@ -1631,6 +1944,7 @@ const GoalEditorModal: React.FC<GoalEditorModalProps> = ({ goal, onClose, onSave
                       const km = draft.totalDistanceKm || 1;
                       setDraft({
                         ...draft,
+                        targetType: 'time',
                         totalTargetTimeSec: sec,
                         runTargetPaceSec: Math.round(sec / km),
                       });
@@ -1640,30 +1954,100 @@ const GoalEditorModal: React.FC<GoalEditorModalProps> = ({ goal, onClose, onSave
                 </div>
 
                 <div className="space-y-1">
-                  <label className={`text-[11px] font-bold ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
-                    Target Pace (mm:ss/km)
+                  <label className={`text-[11px] font-bold block ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
+                    Target Pace (/km)
                   </label>
-                  <input
-                    type="text"
-                    defaultValue={formatPaceMinSec(
+                  <GoalMinSecInput
+                    totalSeconds={
                       draft.runTargetPaceSec ||
-                        (draft.totalDistanceKm > 0
-                          ? draft.totalTargetTimeSec / draft.totalDistanceKm
-                          : 285)
-                    )}
-                    onBlur={(e) => {
-                      const paceSec = parseDurationInput(e.target.value);
+                      (draft.totalDistanceKm > 0
+                        ? Math.round(draft.totalTargetTimeSec / draft.totalDistanceKm)
+                        : 285)
+                    }
+                    unitSuffix="/km"
+                    isLight={isLight}
+                    onChangeSeconds={(paceSec) => {
                       const km = draft.totalDistanceKm || 1;
                       setDraft({
                         ...draft,
+                        targetType: 'time',
                         runTargetPaceSec: paceSec,
                         totalTargetTimeSec: Math.round(km * paceSec),
                       });
                     }}
-                    className={inputClass}
                   />
                 </div>
               </div>
+
+              {/* Priority-Aware Achievable Race Pace Suggestions */}
+              {(() => {
+                const pacing = computePriorityAwareRacePacing(
+                  profile,
+                  draft.totalDistanceKm || 16.093,
+                  draft.runElevationGainMeters ?? 35,
+                  draft.runCourseType || 'road',
+                  draft.eventDate
+                );
+                const sugs = [pacing.byPriority.A, pacing.byPriority.B, pacing.byPriority.C];
+                return (
+                  <div className={`p-2.5 rounded-xl border space-y-1.5 ${
+                    isLight ? 'bg-white border-slate-200' : 'bg-slate-900/70 border-slate-800'
+                  }`}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className={`text-[10px] font-extrabold uppercase tracking-wider ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
+                        Suggested Achievable Pace (Priority {draft.priority} Recommended)
+                      </span>
+                      <span className={`text-[10px] ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+                        Click to apply
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                      {sugs.map((sug) => {
+                        const isCurrent = Math.abs((draft.totalTargetTimeSec || 0) - sug.targetTimeSec) <= 5;
+                        const isPriorityMatch = draft.priority === sug.priority;
+                        return (
+                          <button
+                            key={sug.priority}
+                            type="button"
+                            onClick={() =>
+                              setDraft({
+                                ...draft,
+                                targetType: 'time',
+                                totalTargetTimeSec: sug.targetTimeSec,
+                                runTargetPaceSec: sug.targetPaceSecPerKm,
+                              })
+                            }
+                            className={`px-2.5 py-1.5 rounded-lg border text-left transition-all cursor-pointer flex flex-col ${
+                              isCurrent
+                                ? isLight
+                                  ? 'bg-emerald-600 text-white border-emerald-700'
+                                  : 'bg-emerald-500/25 text-emerald-200 border-emerald-400/60'
+                                : isPriorityMatch
+                                  ? isLight
+                                    ? 'bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border-indigo-300'
+                                    : 'bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border-indigo-500/40'
+                                  : isLight
+                                    ? 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                                    : 'bg-slate-950 hover:bg-slate-800 text-slate-300 border-slate-800'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1 text-[10px] font-extrabold">
+                              <span>
+                                Priority {sug.priority} {isPriorityMatch ? '★' : ''}
+                              </span>
+                              <span className="font-mono">{sug.targetTimeFormatted}</span>
+                            </div>
+                            <div className="text-[10px] font-semibold opacity-90">
+                              {sug.targetPaceKmFormatted} · {sug.targetPaceMileFormatted}
+                            </div>
+                            <div className="text-[9px] opacity-75 truncate">{sug.targetHrRange}</div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
@@ -1694,7 +2078,7 @@ const GoalEditorModal: React.FC<GoalEditorModalProps> = ({ goal, onClose, onSave
                         runElevationGainMeters: Number(e.target.value) || undefined,
                       })
                     }
-                    placeholder="e.g. 150"
+                    placeholder="e.g. 35"
                     className={inputClass}
                   />
                 </div>
@@ -1721,9 +2105,17 @@ const GoalEditorModal: React.FC<GoalEditorModalProps> = ({ goal, onClose, onSave
                     type="number"
                     step="0.1"
                     value={draft.totalDistanceKm}
-                    onChange={(e) =>
-                      setDraft({ ...draft, totalDistanceKm: Number(e.target.value) || 0 })
-                    }
+                    onChange={(e) => {
+                      const km = Number(e.target.value) || 0;
+                      const matchedPreset = BIKE_DISTANCE_PRESETS.find(
+                        (p) => p.label !== 'Custom' && Math.abs(p.distanceKm - km) < 0.05
+                      );
+                      setDraft({
+                        ...draft,
+                        distancePreset: matchedPreset ? matchedPreset.label : 'Custom',
+                        totalDistanceKm: km,
+                      });
+                    }}
                     className={inputClass}
                   />
                 </div>
@@ -1824,8 +2216,12 @@ const GoalEditorModal: React.FC<GoalEditorModalProps> = ({ goal, onClose, onSave
                     value={draft.swimDistanceMeters || draft.totalDistanceKm * 1000}
                     onChange={(e) => {
                       const m = Number(e.target.value) || 0;
+                      const matchedPreset = SWIM_DISTANCE_PRESETS.find(
+                        (p) => p.label !== 'Custom' && p.distanceMeters === m
+                      );
                       setDraft({
                         ...draft,
+                        distancePreset: matchedPreset ? matchedPreset.label : 'Custom',
                         swimDistanceMeters: m,
                         totalDistanceKm: Number((m / 1000).toFixed(3)),
                       });

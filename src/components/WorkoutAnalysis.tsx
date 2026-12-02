@@ -12,10 +12,14 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import type { StravaActivity, StravaActivityDetailsRecord } from '../utils/stravaActivities';
-import { classifyActivity } from '../utils/stravaActivities';
+import {
+  classifyActivity,
+  generateAutoSplitsFromStreamsOrActivity,
+  hasSingleOrNoLaps,
+} from '../utils/stravaActivities';
 import type { AthleteProfile } from '../types/athlete';
 
-export type WorkoutAnalysisMetric = 'pace' | 'swim_pace' | 'stroke' | 'power' | 'heartrate' | 'speed';
+export type WorkoutAnalysisMetric = 'pace' | 'swim_pace' | 'stroke' | 'cadence' | 'power' | 'heartrate' | 'speed';
 
 export interface WorkoutAnalysisLap {
   id: string | number;
@@ -123,7 +127,8 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
   theme = 'dark',
 }) => {
   const isLight = theme === 'light';
-  const { category } = classifyActivity(activity);
+  const { category, subType } = classifyActivity(activity);
+  const isTurboTrainer = subType === 'Turbo Trainer';
 
   const thresholdRunPaceSec =
     athleteProfile?.thresholdPaceRunOutdoorSec ||
@@ -133,22 +138,81 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
   const ftp = athleteProfile?.bikeFtp || 250;
   const maxHr = athleteProfile?.maxHeartRate || 185;
 
-  // Extract all available laps
+  const isAutoCreatedSplits = useMemo(
+    () => hasSingleOrNoLaps(activity, details || undefined),
+    [activity, details]
+  );
+
+  // Extract all available laps (or auto-created splits when 0 or 1 lap exists)
   const laps: WorkoutAnalysisLap[] = useMemo(() => {
     const rawLaps = (details?.activity?.laps as any[]) || (activity as any)?.laps;
     const calibratedRun = details?.calibration?.calibratedRunSections;
     const calibratedSwim = details?.calibration?.calibratedLaps;
-    const splits = (details?.activity?.splits_metric as any[]) || (activity as any)?.splits_metric;
+
+    const cadStream = (details?.streams as any)?.cadence?.data as number[] | undefined;
+    const hrStream = (details?.streams as any)?.heartrate?.data as number[] | undefined;
+    const rawActCad = (details?.activity?.average_cadence as number) || activity.average_cadence;
+    const normalizedActCad =
+      rawActCad && rawActCad > 0
+        ? category === 'Run' && rawActCad < 110
+          ? Math.round(rawActCad * 2)
+          : Math.round(rawActCad)
+        : undefined;
+
+    const hasCustomCalibratedRun =
+      category === 'Run' &&
+      Array.isArray(calibratedRun) &&
+      calibratedRun.length > 1 &&
+      !calibratedRun.every((s) => String(s.id || '').startsWith('split-1km-'));
 
     // 1. If Calibrated Run Sections exist (indoor treadmill interval recreation):
-    if (category === 'Run' && calibratedRun && calibratedRun.length > 0) {
+    if (hasCustomCalibratedRun && calibratedRun) {
+      let cumSec = 0;
       return calibratedRun.map((sec, idx) => {
         const durSec = sec.durationSec || 60;
+        const startSec = cumSec;
+        const endSec = cumSec + durSec;
+        cumSec = endSec;
+
         const spdKph = sec.speedKph || 0;
         const distM = Math.round((spdKph / 3.6) * durSec);
         const distKmStr = `${(distM / 1000).toFixed(2)} km`;
         const paceSec = spdKph > 0 ? 3600 / spdKph : 600;
         const isInterval = spdKph >= 13 || paceSec <= thresholdRunPaceSec;
+
+        let lapCadence = (sec as any).cadenceSpm || (sec as any).average_cadence;
+        if (!lapCadence && Array.isArray(cadStream) && cadStream.length > startSec) {
+          const slice = cadStream
+            .slice(startSec, Math.min(cadStream.length, endSec))
+            .map(Number)
+            .filter((c) => Number.isFinite(c) && c > 0);
+          if (slice.length > 0) {
+            const avgC = slice.reduce((a, b) => a + b, 0) / slice.length;
+            lapCadence = avgC < 110 ? Math.round(avgC * 2) : Math.round(avgC);
+          }
+        }
+        if (!lapCadence && normalizedActCad) {
+          lapCadence = normalizedActCad;
+        } else if (lapCadence && lapCadence < 110) {
+          lapCadence = Math.round(lapCadence * 2);
+        }
+
+        let lapHr: number | undefined =
+          Array.isArray(rawLaps) && rawLaps[idx]?.average_heartrate
+            ? Math.round(Number(rawLaps[idx].average_heartrate))
+            : undefined;
+        if (Array.isArray(hrStream) && hrStream.length > startSec) {
+          const hrSlice = hrStream
+            .slice(startSec, Math.min(hrStream.length, endSec))
+            .map(Number)
+            .filter((h) => Number.isFinite(h) && h > 40);
+          if (hrSlice.length > 0) {
+            lapHr = Math.round(hrSlice.reduce((a, b) => a + b, 0) / hrSlice.length);
+          }
+        }
+        if (!lapHr && activity.average_heartrate) {
+          lapHr = Math.round(activity.average_heartrate);
+        }
 
         return {
           id: sec.id || `calib-run-${idx + 1}`,
@@ -162,7 +226,8 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
           avgSpeedKph: Number(spdKph.toFixed(1)),
           paceSecPerKm: paceSec,
           paceFormatted: `${formatPaceSec(paceSec)} /km`,
-          avgHr: activity.average_heartrate ? Math.round(activity.average_heartrate) : undefined,
+          avgHr: lapHr,
+          avgCadence: lapCadence,
           isInterval,
           zoneLabel: getRunPaceZone(paceSec, thresholdRunPaceSec),
         };
@@ -170,13 +235,17 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
     }
 
     // 2. If Calibrated Swim Laps exist:
-    if (category === 'Swim' && calibratedSwim && calibratedSwim.length > 0) {
+    if (category === 'Swim' && calibratedSwim && calibratedSwim.length > 1) {
       return calibratedSwim.map((lap, idx) => {
         const isRest = Boolean(lap.isRest || lap.distanceM <= 0);
         const distM = lap.distanceM || 0;
         const durSec = lap.movingTimeSec || 0;
         const paceSec = !isRest && distM > 0 && durSec > 0 ? (durSec / distM) * 100 : 0;
-        const strokeRate = (lap as any).average_cadence || (lap as any).strokeRate || (activity.average_cadence ? Math.round(activity.average_cadence) : undefined);
+        const strokeRate =
+          lap.strokeRateSpm ||
+          (lap as any).average_cadence ||
+          (lap as any).strokeRate ||
+          normalizedActCad;
 
         return {
           id: `calib-swim-${idx + 1}`,
@@ -190,7 +259,7 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
           avgSpeedKph: distM > 0 && durSec > 0 ? Number(((distM / durSec) * 3.6).toFixed(1)) : 0,
           swimPaceSecPer100m: paceSec,
           swimPaceFormatted: isRest ? 'Rest' : `${formatSwimPaceSec(paceSec)} /100m`,
-          avgHr: activity.average_heartrate ? Math.round(activity.average_heartrate) : undefined,
+          avgHr: lap.avgHr ?? (activity.average_heartrate ? Math.round(activity.average_heartrate) : undefined),
           avgCadence: isRest ? undefined : strokeRate,
           isRest,
           isInterval: !isRest && paceSec > 0 && paceSec <= thresholdSwimPaceSec,
@@ -199,8 +268,37 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
       });
     }
 
-    // 3. Raw Strava Laps (Run, Bike, or Swim):
-    if (Array.isArray(rawLaps) && rawLaps.length > 0) {
+    // 3. Raw Strava Laps when activity has more than 1 lap (or when lap data was explicitly re-fetched):
+    const effectiveDistM =
+      details?.calibration?.calibratedDistanceM ??
+      ((details?.activity as any)?.distance as number) ??
+      activity.distance ??
+      0;
+    const effectiveMovingSec =
+      details?.calibration?.calibratedMovingTimeSec ??
+      ((details?.activity as any)?.moving_time as number) ??
+      activity.moving_time ??
+      0;
+    const rawLapsDistSum = Array.isArray(rawLaps)
+      ? rawLaps.reduce((acc: number, l: any) => acc + (Number(l?.distance) || 0), 0)
+      : 0;
+    const rawLapsTimeSum = Array.isArray(rawLaps)
+      ? rawLaps.reduce((acc: number, l: any) => acc + (Number(l?.moving_time || l?.elapsed_time) || 0), 0)
+      : 0;
+    const areRawLapsAutoSplits =
+      Array.isArray(rawLaps) &&
+      rawLaps.length > 0 &&
+      rawLaps.every((l: any) => Boolean(l?.isAutoGeneratedSplit));
+    const hasRealStravaLaps =
+      Array.isArray(rawLaps) &&
+      !areRawLapsAutoSplits &&
+      (rawLaps.length > 1 || (rawLaps.length >= 1 && Boolean(details?.lapsRefetchedManually)));
+    const hasCalibratedMismatch =
+      (category === 'Run' || category === 'Bike') &&
+      Boolean(details?.calibration?.calibratedDistanceM || details?.calibration?.calibratedMovingTimeSec) &&
+      (Math.abs(rawLapsDistSum - effectiveDistM) > 25 || Math.abs(rawLapsTimeSum - effectiveMovingSec) > 10);
+
+    if (hasRealStravaLaps || (Array.isArray(rawLaps) && rawLaps.length > 1 && !hasCalibratedMismatch)) {
       return rawLaps.map((lap: any, idx: number) => {
         const distM = Math.round(lap.distance || 0);
         const durSec = Math.round(lap.moving_time || lap.elapsed_time || 0);
@@ -214,18 +312,26 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
         const watts = lap.average_watts ? Math.round(lap.average_watts) : undefined;
         const hr = lap.average_heartrate ? Math.round(lap.average_heartrate) : undefined;
 
-        let strokeRate = lap.average_cadence ? Math.round(lap.average_cadence) : undefined;
-        const cadStream = (details?.streams as any)?.cadence?.data;
-        if (!strokeRate && category === 'Swim' && Array.isArray(cadStream)) {
+        let lapCadence: number | undefined;
+        if (lap.average_cadence && Number(lap.average_cadence) > 0) {
+          const rawC = Number(lap.average_cadence);
+          lapCadence = category === 'Run' && rawC < 110 ? Math.round(rawC * 2) : Math.round(rawC);
+        }
+        if (!lapCadence && Array.isArray(cadStream)) {
           if (typeof lap.start_index === 'number' && typeof lap.end_index === 'number' && cadStream.length > lap.start_index) {
-            const slice = cadStream.slice(lap.start_index, lap.end_index + 1).filter((c: number) => c > 15);
+            const minThreshold = category === 'Swim' ? 15 : 0;
+            const slice = cadStream
+              .slice(lap.start_index, lap.end_index + 1)
+              .map(Number)
+              .filter((c: number) => Number.isFinite(c) && c > minThreshold);
             if (slice.length > 0) {
-              strokeRate = Math.round(slice.reduce((a: number, b: number) => a + b, 0) / slice.length);
+              const avgC = slice.reduce((a: number, b: number) => a + b, 0) / slice.length;
+              lapCadence = category === 'Run' && avgC < 110 ? Math.round(avgC * 2) : Math.round(avgC);
             }
           }
         }
-        if (!strokeRate && category === 'Swim' && activity.average_cadence) {
-          strokeRate = Math.round(activity.average_cadence);
+        if (!lapCadence && normalizedActCad) {
+          lapCadence = normalizedActCad;
         }
 
         let zoneLabel = '';
@@ -262,7 +368,7 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
           avgWatts: category === 'Run' ? undefined : watts,
           avgHr: hr,
           maxHr: lap.max_heartrate ? Math.round(lap.max_heartrate) : undefined,
-          avgCadence: isRest ? undefined : strokeRate,
+          avgCadence: isRest ? undefined : lapCadence,
           isRest,
           isInterval,
           zoneLabel,
@@ -270,37 +376,64 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
       });
     }
 
-    // 4. Fallback to Kilometer Splits if available:
-    if (Array.isArray(splits) && splits.length > 0) {
-      return splits.map((s: any, idx: number) => {
-        const distM = Math.round(s.distance || 1000);
-        const durSec = Math.round(s.moving_time || s.elapsed_time || 0);
-        const paceSec = distM > 0 && durSec > 0 ? durSec / (distM / 1000) : 300;
-        const speedKph = durSec > 0 ? Number(((distM / durSec) * 3.6).toFixed(1)) : 0;
-        const hr = s.average_heartrate ? Math.round(s.average_heartrate) : undefined;
-        const watts = s.average_watts ? Math.round(s.average_watts) : undefined;
+    // 4. Activity has 0 or 1 lap: Auto-create splits (1km Run, 2km Bike, 100m Swim)
+    const splitDistM = category === 'Bike' ? 2000 : category === 'Swim' ? 100 : 1000;
+    const autoChunks = generateAutoSplitsFromStreamsOrActivity(
+      activity,
+      details || undefined,
+      splitDistM
+    );
 
-        return {
-          id: `split-${idx + 1}`,
-          lapIndex: s.split || idx + 1,
-          name: `Km ${idx + 1}`,
-          distanceM: distM,
-          distanceFormatted: `${(distM / 1000).toFixed(2)} km`,
-          movingTimeSec: durSec,
-          durationFormatted: formatLapDuration(durSec),
-          elapsedTimeSec: durSec,
-          avgSpeedKph: speedKph,
-          paceSecPerKm: paceSec,
-          paceFormatted: `${formatPaceSec(paceSec)} /km`,
-          avgWatts: category === 'Run' ? undefined : watts,
-          avgHr: hr,
-          zoneLabel: category === 'Run' ? getRunPaceZone(paceSec, thresholdRunPaceSec) : hr ? getHeartRateZone(hr, maxHr) : '',
-        };
-      });
-    }
+    return autoChunks.map((chunk) => {
+      const distM = chunk.distanceM;
+      const durSec = chunk.movingTimeSec;
+      const paceSec = chunk.paceSecPerKm;
+      const swimPaceSec = chunk.swimPaceSecPer100m;
+      const speedKph = Number(chunk.avgSpeedKph);
+      const watts = chunk.avgWatts;
+      const hr = chunk.avgHr;
 
-    // 5. If no laps or splits: return empty array
-    return [];
+      let zoneLabel = '';
+      let isInterval = false;
+      if (category === 'Run') {
+        zoneLabel = getRunPaceZone(paceSec, thresholdRunPaceSec);
+        isInterval = paceSec <= thresholdRunPaceSec * 1.05;
+      } else if (category === 'Bike') {
+        zoneLabel = watts ? getBikePowerZone(watts, ftp) : hr ? getHeartRateZone(hr, maxHr) : '';
+        isInterval = watts ? watts >= ftp * 0.95 : speedKph >= 25;
+      } else if (category === 'Swim') {
+        zoneLabel = getSwimPaceZone(swimPaceSec, thresholdSwimPaceSec);
+        isInterval = swimPaceSec <= thresholdSwimPaceSec * 1.05;
+      } else {
+        zoneLabel = hr ? getHeartRateZone(hr, maxHr) : '';
+      }
+
+      const distFormatted =
+        category === 'Swim' ? `${distM} m` : `${(distM / 1000).toFixed(2)} km`;
+
+      return {
+        id: `auto-split-${chunk.splitIndex}`,
+        lapIndex: chunk.splitIndex,
+        name: `Split ${chunk.splitIndex}`,
+        distanceM: distM,
+        distanceFormatted: distFormatted,
+        movingTimeSec: durSec,
+        durationFormatted: formatLapDuration(durSec),
+        elapsedTimeSec: durSec,
+        avgSpeedKph: speedKph,
+        paceSecPerKm: paceSec,
+        paceFormatted: `${formatPaceSec(paceSec)} /km`,
+        swimPaceSecPer100m: swimPaceSec,
+        swimPaceFormatted: `${formatSwimPaceSec(swimPaceSec)} /100m`,
+        avgWatts: category === 'Run' ? undefined : watts,
+        avgHr: hr,
+        maxHr: chunk.maxHr,
+        avgCadence: chunk.avgCadence,
+        isRest: false,
+        isInterval,
+        zoneLabel,
+      };
+    });
   }, [activity, details, category, thresholdRunPaceSec, thresholdSwimPaceSec, ftp, maxHr]);
 
   // Determine available metrics for switching
@@ -308,10 +441,12 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
     const list: WorkoutAnalysisMetric[] = [];
     const hasHr = laps.some((l) => l.avgHr && l.avgHr > 0);
     const hasWatts = laps.some((l) => l.avgWatts && l.avgWatts > 0);
+    const hasCadence = laps.some((l) => l.avgCadence && l.avgCadence > 0) || Boolean(activity.average_cadence);
 
     if (category === 'Run') {
       list.push('pace');
       if (hasHr) list.push('heartrate');
+      if (hasCadence) list.push('cadence');
     } else if (category === 'Swim') {
       list.push('swim_pace');
       if (hasHr) list.push('heartrate');
@@ -319,22 +454,24 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
     } else if (category === 'Bike') {
       if (hasWatts) list.push('power');
       if (hasHr) list.push('heartrate');
-      list.push('speed');
+      if (hasCadence) list.push('cadence');
+      if (!isTurboTrainer) list.push('speed');
       if (!hasWatts) list.push('power');
     } else {
       if (hasHr) list.push('heartrate');
       if (hasWatts) list.push('power');
+      if (hasCadence) list.push('cadence');
       list.push('pace');
     }
     return list;
-  }, [category, laps]);
+  }, [category, isTurboTrainer, laps, activity.average_cadence]);
 
   // Active selected metric
   const [activeMetric, setActiveMetric] = useState<WorkoutAnalysisMetric>(() => {
     if (category === 'Swim') return 'swim_pace';
     if (category === 'Bike') {
       const hasWatts = (activity.average_watts || 0) > 0;
-      return hasWatts ? 'power' : 'speed';
+      return hasWatts || isTurboTrainer ? 'power' : 'speed';
     }
     return 'pace';
   });
@@ -390,14 +527,20 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
       values = laps.map((l) => (l.swimPaceSecPer100m && l.swimPaceSecPer100m > 0 ? l.swimPaceSecPer100m : 180));
       const actDist100m = (activity.distance || 1) / 100;
       avgValue = activity.moving_time && actDist100m > 0 ? activity.moving_time / actDist100m : 105;
-    } else if (activeMetric === 'stroke') {
+    } else if (activeMetric === 'stroke' || activeMetric === 'cadence') {
       values = laps.map((l) => (l.avgCadence && l.avgCadence > 0 ? l.avgCadence : 0));
       const nonZero = values.filter((v) => v > 0);
-      avgValue = activity.average_cadence
-        ? Math.round(activity.average_cadence)
-        : nonZero.length > 0
-        ? Math.round(nonZero.reduce((a, b) => a + b, 0) / nonZero.length)
-        : 32;
+      const rawActCad = (details?.activity?.average_cadence as number) || activity.average_cadence;
+      const normActCad =
+        rawActCad && rawActCad > 0
+          ? category === 'Run' && rawActCad < 110
+            ? Math.round(rawActCad * 2)
+            : Math.round(rawActCad)
+          : undefined;
+      avgValue =
+        nonZero.length > 0
+          ? Math.round(nonZero.reduce((a, b) => a + b, 0) / nonZero.length)
+          : normActCad ?? (category === 'Run' ? 170 : category === 'Bike' ? 85 : 32);
     } else if (activeMetric === 'power') {
       values = laps.map((l) => l.avgWatts || 0);
       avgValue = activity.average_watts || (values.length ? values.reduce((a, b) => a + b, 0) / values.length : 200);
@@ -439,9 +582,10 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
         const label = activeMetric === 'pace' ? formatPaceSec(s) : formatSwimPaceSec(s);
         yTicks.push({ val: s, label, yRatio: ratio });
       }
-    } else if (activeMetric === 'stroke') {
-      const strokeMin = Math.max(0, Math.floor((minVal - 3) / 5) * 5);
-      const strokeMax = Math.max(strokeMin + 20, Math.ceil((maxVal + 3) / 5) * 5);
+    } else if (activeMetric === 'stroke' || activeMetric === 'cadence') {
+      const pad = category === 'Run' ? 6 : 4;
+      const strokeMin = Math.max(0, Math.floor((minVal - pad) / 5) * 5);
+      const strokeMax = Math.max(strokeMin + 20, Math.ceil((maxVal + pad) / 5) * 5);
       yMin = strokeMin;
       yMax = strokeMax;
 
@@ -477,7 +621,7 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
       yTicks,
       isPaceMetric,
     };
-  }, [laps, activeMetric, activity]);
+  }, [laps, activeMetric, activity, details, category]);
 
   // Chart dimensions & layout calculations
   const VIEW_WIDTH = 640;
@@ -532,7 +676,7 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
       // Active fast interval vs recovery jog / slower pace:
       // Strava colors: active fast interval bouts are deep navy blue, recovery/slower are soft pastel blue
       const isSelected = lap.lapIndex === selectedLapIndex;
-      const isFastBout = activeMetric === 'stroke'
+      const isFastBout = activeMetric === 'stroke' || activeMetric === 'cadence'
         ? (val >= (chartData?.avgValue || 30))
         : (lap.isInterval ?? (heightRatio >= 0.55));
 
@@ -548,6 +692,8 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
       };
     });
   }, [chartData, laps, selectedLapIndex, activeMetric, PLOT_WIDTH, PLOT_HEIGHT, MARGIN_LEFT, MARGIN_TOP]);
+
+  const cadenceUnit = category === 'Bike' ? 'rpm' : 'spm';
 
   // Selected Lap info formatted for the banner
   const activeMetricBannerText = useMemo<{
@@ -568,6 +714,16 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
       zoneStr = selectedLap.swimPaceFormatted && selectedLap.swimPaceFormatted !== 'Rest'
         ? `${selectedLap.swimPaceFormatted} pace`
         : selectedLap.zoneLabel || '';
+    } else if (activeMetric === 'cadence') {
+      metricValStr = selectedLap.avgCadence ? `${selectedLap.avgCadence} ${cadenceUnit}` : `-- ${cadenceUnit}`;
+      zoneStr =
+        category === 'Run'
+          ? `${selectedLap.paceFormatted || ''} ${selectedLap.zoneLabel ? `· ${selectedLap.zoneLabel}` : ''}`.trim()
+          : category === 'Bike'
+          ? isTurboTrainer
+            ? `${selectedLap.avgWatts ? `${selectedLap.avgWatts} W` : ''}${selectedLap.zoneLabel ? `${selectedLap.avgWatts ? ' · ' : ''}${selectedLap.zoneLabel}` : ''}`
+            : `${selectedLap.avgWatts ? `${selectedLap.avgWatts} W · ` : ''}${selectedLap.avgSpeedKph} kph`
+          : selectedLap.zoneLabel || '';
     } else if (activeMetric === 'power') {
       metricValStr = selectedLap.avgWatts ? `${selectedLap.avgWatts} W` : '-- W';
       if (selectedLap.avgWatts && ftp > 0) {
@@ -584,12 +740,18 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
       metricValStr = `${selectedLap.avgSpeedKph} kph`;
     }
 
+    if (activeMetric !== 'stroke' && activeMetric !== 'cadence' && selectedLap.avgCadence) {
+      zoneStr = zoneStr
+        ? `${zoneStr} • ${selectedLap.avgCadence} ${cadenceUnit}`
+        : `${selectedLap.avgCadence} ${cadenceUnit}`;
+    }
+
     return {
       lapIndex: selectedLap.lapIndex,
       metricValStr,
       zoneStr,
     };
-  }, [selectedLap, activeMetric, ftp, maxHr]);
+  }, [selectedLap, activeMetric, ftp, maxHr, cadenceUnit, category, isTurboTrainer]);
 
   // Dashed average line Y coordinate
   const avgLineY = useMemo(() => {
@@ -643,7 +805,9 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
               Workout Analysis
             </h4>
             <p className={`text-[11px] ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
-              {laps.length} {laps.length === 1 ? 'Lap' : 'Laps'} recorded • Tap bar or row to inspect
+              {isAutoCreatedSplits
+                ? 'Splits (Auto-Created) • Tap bar or row to inspect'
+                : `${laps.length} ${laps.length === 1 ? 'Lap' : 'Laps'} recorded • Tap bar or row to inspect`}
             </p>
           </div>
         </div>
@@ -666,8 +830,11 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
                 label = 'Swim Pace';
                 icon = <Gauge className="w-3 h-3" />;
               } else if (m === 'stroke') {
-                label = 'Stroke';
+                label = 'Cadence / Stroke';
                 icon = <Waves className="w-3 h-3" />;
+              } else if (m === 'cadence') {
+                label = `Cadence (${cadenceUnit})`;
+                icon = <Activity className="w-3 h-3" />;
               } else if (m === 'power') {
                 label = 'Power (W)';
                 icon = <Zap className="w-3 h-3" />;
@@ -711,7 +878,7 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
           }`}
         >
           <span className={`font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>
-            Lap {activeMetricBannerText.lapIndex}
+            {isAutoCreatedSplits ? 'Split' : 'Lap'} {activeMetricBannerText.lapIndex}
           </span>
           <span className="text-slate-400">•</span>
           <span
@@ -740,7 +907,7 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
       <div className="relative w-full overflow-x-auto select-none pt-2 pb-1">
         <svg
           viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
-          className="w-full h-auto min-w-[520px] block"
+          className={`w-full h-auto block ${laps.length > 10 ? 'min-w-[520px]' : ''}`}
           style={{ maxHeight: '240px' }}
         >
           {/* Horizontal Gridlines & Y-Axis Labels */}
@@ -786,6 +953,8 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
               ? '/100m'
               : activeMetric === 'stroke'
               ? 'spm'
+              : activeMetric === 'cadence'
+              ? cadenceUnit
               : activeMetric === 'power'
               ? 'W'
               : activeMetric === 'heartrate'
@@ -949,7 +1118,7 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
             isLight ? 'bg-slate-50 text-slate-700 border-slate-200' : 'bg-slate-950/70 text-slate-400 border-slate-800'
           }`}
         >
-          <span>Laps</span>
+          <span>{isAutoCreatedSplits ? 'Splits (Auto-Created)' : 'Laps'}</span>
           <span className="text-[11px] font-normal normal-case opacity-75">
             {chartData?.avgValue ? (
               <span>
@@ -961,6 +1130,8 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
                     ? `${formatSwimPaceSec(chartData.avgValue)}/100m`
                     : activeMetric === 'stroke'
                     ? `${Math.round(chartData.avgValue)} spm`
+                    : activeMetric === 'cadence'
+                    ? `${Math.round(chartData.avgValue)} ${cadenceUnit}`
                     : activeMetric === 'power'
                     ? `${Math.round(chartData.avgValue)}W`
                     : activeMetric === 'heartrate'
@@ -975,6 +1146,36 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
         {/* Scrollable Laps Table */}
         <div ref={tableContainerRef} className="max-h-72 overflow-y-auto divide-y divide-slate-800/60">
           <table className="w-full text-xs text-left">
+            <thead
+              className={`text-[10px] uppercase tracking-wider font-semibold border-b ${
+                isLight ? 'bg-slate-100/70 text-slate-500 border-slate-200' : 'bg-slate-950/50 text-slate-500 border-slate-800/80'
+              }`}
+            >
+              <tr>
+                <th className="w-1.5 p-0" />
+                <th className="py-1.5 px-3 w-12">#</th>
+                <th className="py-1.5 px-3">Dist</th>
+                <th className="py-1.5 px-3 text-right">Time</th>
+                <th className="py-1.5 px-3 text-right">Cadence</th>
+                <th className="py-1.5 px-4 text-right">
+                  {activeMetric === 'pace'
+                    ? 'Pace'
+                    : activeMetric === 'swim_pace'
+                    ? 'Pace'
+                    : activeMetric === 'stroke' || activeMetric === 'cadence'
+                    ? category === 'Bike'
+                      ? isTurboTrainer
+                        ? 'Power'
+                        : 'Power / Speed'
+                      : 'Pace'
+                    : activeMetric === 'power'
+                    ? 'Power'
+                    : activeMetric === 'heartrate'
+                    ? 'Heart Rate'
+                    : 'Speed'}
+                </th>
+              </tr>
+            </thead>
             <tbody className="divide-y divide-slate-800/40">
               {laps.map((lap) => {
                 const isSelected = lap.lapIndex === selectedLapIndex;
@@ -982,8 +1183,18 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
                 let metricCellText = lap.paceFormatted || '--';
                 if (activeMetric === 'swim_pace') {
                   metricCellText = lap.swimPaceFormatted || '--';
-                } else if (activeMetric === 'stroke') {
-                  metricCellText = lap.avgCadence ? `${lap.avgCadence} spm` : '--';
+                } else if (activeMetric === 'stroke' || activeMetric === 'cadence') {
+                  if (category === 'Swim') {
+                    metricCellText = lap.swimPaceFormatted || '--';
+                  } else if (category === 'Bike') {
+                    metricCellText = lap.avgWatts
+                      ? `${lap.avgWatts} W`
+                      : isTurboTrainer
+                      ? '--'
+                      : `${lap.avgSpeedKph} kph`;
+                  } else {
+                    metricCellText = lap.paceFormatted || '--';
+                  }
                 } else if (activeMetric === 'power') {
                   metricCellText = lap.avgWatts ? `${lap.avgWatts} W` : '--';
                 } else if (activeMetric === 'heartrate') {
@@ -991,6 +1202,9 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
                 } else if (activeMetric === 'speed') {
                   metricCellText = `${lap.avgSpeedKph} kph`;
                 }
+
+                const cadenceCellText = lap.avgCadence ? `${lap.avgCadence} ${cadenceUnit}` : '--';
+                const isCadenceActive = activeMetric === 'stroke' || activeMetric === 'cadence';
 
                 return (
                   <tr
@@ -1035,11 +1249,32 @@ export const WorkoutAnalysis: React.FC<WorkoutAnalysisProps> = ({
                       {lap.durationFormatted}
                     </td>
 
-                    {/* Col 4: Primary Metric Value (e.g. 3:32 /km, 285 W, 162 bpm) */}
+                    {/* Col 4: Cadence */}
+                    <td className="py-2.5 px-3 text-right font-mono">
+                      <span
+                        className={
+                          isCadenceActive
+                            ? isSelected
+                              ? isLight
+                                ? 'text-[#0A3B75] font-bold'
+                                : 'text-blue-400 font-bold'
+                              : isLight
+                              ? 'text-sky-700 font-bold'
+                              : 'text-sky-400 font-bold'
+                            : isLight
+                            ? 'text-slate-600'
+                            : 'text-sky-400/90'
+                        }
+                      >
+                        {cadenceCellText}
+                      </span>
+                    </td>
+
+                    {/* Col 5: Primary Metric Value (e.g. 3:32 /km, 285 W, 162 bpm) */}
                     <td className="py-2.5 px-4 text-right font-mono font-bold">
                       <span
                         className={
-                          isSelected
+                          !isCadenceActive && isSelected
                             ? isLight
                               ? 'text-[#0A3B75]'
                               : 'text-blue-400'
