@@ -1300,10 +1300,7 @@ export default function App() {
 
   return (
     <div
-      style={{
-        zoom: typeof displayDensity === 'number' && displayDensity !== 100 ? `${displayDensity}%` : undefined,
-      }}
-      className={`min-h-screen flex flex-col font-sans antialiased pb-20 sm:pb-12 transition-colors ${
+      className={`min-h-screen flex flex-col font-sans antialiased overflow-x-clip pb-20 sm:pb-12 transition-colors ${
         theme === 'light' ? 'bg-slate-50 text-slate-900' : 'bg-[#090A0F] text-slate-100'
       }`}
     >
